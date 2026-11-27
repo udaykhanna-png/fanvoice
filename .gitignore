@@ -1,0 +1,8 @@
+.env
+data/raw/
+data/synth/
+models/
+.venv/
+__pycache__/
+.pytest_cache/
+.claude/settings.local.json

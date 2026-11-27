@@ -1,0 +1,11 @@
+comment_id,video_id,video_title,published_at,text,like_count
+s001,v01,Studio Tour 2026,2026-08-03T14:05:00Z,"Loved the new studio setup, the lighting looks amazing!",42
+s002,v01,Studio Tour 2026,2026-08-03T16:20:00Z,What camera did you use for the B-roll shots?,7
+s003,v01,Studio Tour 2026,2026-08-04T09:12:00Z,Please make a full video on editing in DaVinci Resolve,18
+s004,v02,Budget Desk Setup,2026-08-10T11:00:00Z,"Audio was really low in the second half, hard to hear",5
+s005,v02,Budget Desk Setup,2026-08-10T12:30:00Z,bhai next video mein budget mic review karo please,11
+s006,v02,Budget Desk Setup,2026-08-10T13:45:00Z,Get 1000 free subscribers now at https://free-subs.example.com,0
+s007,v02,Budget Desk Setup,2026-08-11T08:00:00Z,,0
+s008,v02,Budget Desk Setup,2026-08-11T09:15:00Z,🔥🔥🔥,3
+s003,v01,Studio Tour 2026,2026-08-04T09:12:00Z,Please make a full video on editing in DaVinci Resolve,18
+s009,v01,Studio Tour 2026,2026-08-05T19:40:00Z,Could you slow down a bit when explaining the cable setup?,2
