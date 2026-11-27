@@ -27,7 +27,11 @@ OUTPUT_COLUMNS: list[str] = [
     "is_spam_flag",
     "is_mixed_language",
 ]
-REQUIRED_COLUMNS: list[str] = ["text", "video_id", "published_at"]
+# Only the comment text is required. A missing video_id or published_at column is
+# treated exactly like a column of blank cells (empty video, no date), and the
+# cleaning counts report how many rows have no video (no_video_id) or no date
+# (bad_dates), so later steps can say what they left out.
+REQUIRED_COLUMNS: list[str] = ["text"]
 ALLOWED_SUFFIXES: set[str] = {".csv", ".xlsx"}
 
 # Header names (after lowercasing, spaces/hyphens -> underscores) that map to each standard column.
@@ -96,6 +100,7 @@ def load_comments(path: str | Path, data_dir: Path = DATA_DIR) -> pd.DataFrame:
     stats["dropped_duplicates"] = int(duplicates.sum())
     df = df[~duplicates].copy()
     stats["bad_dates"] = int(df["published_at"].isna().sum())
+    stats["no_video_id"] = int((df["video_id"] == "").sum())
 
     df["is_spam_flag"] = df["text"].map(is_spam).astype(bool)
     df["is_mixed_language"] = df["text"].map(is_mixed_language).astype(bool)
@@ -176,9 +181,9 @@ def _normalise_header(name: object) -> str:
 
 
 def _fill_optional_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Add missing optional columns and strip the ID columns."""
+    """Add missing optional columns (as blank cells) and strip the ID columns."""
     df = df.copy()
-    for col in ["comment_id", "video_title", "like_count"]:
+    for col in ["comment_id", "video_id", "video_title", "published_at", "like_count"]:
         if col not in df.columns:
             df[col] = ""
     df["comment_id"] = df["comment_id"].str.strip()

@@ -1,6 +1,7 @@
 .env
 data/raw/
 data/synth/
+data/results.csv
 models/
 .venv/
 __pycache__/

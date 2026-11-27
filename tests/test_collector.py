@@ -89,14 +89,60 @@ def test_missing_file_rejected(data_dir: Path) -> None:
         load_comments(data_dir / "nothere.csv", data_dir)
 
 
-@pytest.mark.parametrize("column", ["text", "video_id", "published_at"])
-def test_missing_required_column_names_file_and_column(data_dir: Path, column: str) -> None:
-    rows = [{k: v for k, v in row.items() if k != column} for row in BASE_ROWS]
+def test_missing_required_column_names_file_and_column(data_dir: Path) -> None:
+    rows = [{k: v for k, v in row.items() if k != "text"} for row in BASE_ROWS]
     path = write_csv(data_dir, rows, name="partial.csv")
     with pytest.raises(CollectorError) as err:
         load_comments(path, data_dir)
     assert "partial.csv" in str(err.value)
-    assert column in str(err.value)
+    assert "text" in str(err.value)
+
+
+def test_text_only_file_loads_with_blank_video_and_date(data_dir: Path) -> None:
+    rows = [{"comment": "Great video"}, {"comment": "What mic?"}, {"comment": "Do one on Rust"}]
+    df = load_comments(write_csv(data_dir, rows), data_dir)
+    assert list(df.columns) == OUTPUT_COLUMNS
+    assert len(df) == 3
+    assert (df["video_id"] == "").all()
+    assert (df["video_title"] == "").all()
+    assert df["published_at"].isna().all()
+    assert df.attrs["cleaning"]["no_video_id"] == 3
+    assert df.attrs["cleaning"]["bad_dates"] == 3
+    assert df["comment_id"].is_unique
+
+
+def test_file_without_date_column_loads(data_dir: Path) -> None:
+    rows = [{k: v for k, v in row.items() if k != "published_at"} for row in BASE_ROWS]
+    df = load_comments(write_csv(data_dir, rows), data_dir)
+    assert len(df) == 3
+    assert list(df["video_id"]) == ["v1", "v1", "v2"]
+    assert df["published_at"].isna().all()
+    assert df.attrs["cleaning"]["bad_dates"] == 3
+    assert df.attrs["cleaning"]["no_video_id"] == 0
+
+
+def test_file_without_video_column_loads(data_dir: Path) -> None:
+    rows = [{k: v for k, v in row.items() if k not in ("video_id", "video_title")}
+            for row in BASE_ROWS]
+    df = load_comments(write_csv(data_dir, rows), data_dir)
+    assert len(df) == 3
+    assert (df["video_id"] == "").all()
+    assert df["published_at"].notna().all()
+    assert df.attrs["cleaning"]["no_video_id"] == 3
+    assert df.attrs["cleaning"]["bad_dates"] == 0
+
+
+def test_blank_video_cells_are_counted(data_dir: Path) -> None:
+    rows = BASE_ROWS + [make_row("c4", "", "no video here")]
+    df = load_comments(write_csv(data_dir, rows), data_dir)
+    assert df.attrs["cleaning"]["no_video_id"] == 1
+
+
+def test_identical_texts_without_video_or_date_are_duplicates(data_dir: Path) -> None:
+    rows = [{"comment": "nice"}, {"comment": "nice"}, {"comment": "great"}]
+    df = load_comments(write_csv(data_dir, rows), data_dir)
+    assert list(df["text"]) == ["nice", "great"]
+    assert df.attrs["cleaning"]["dropped_duplicates"] == 1
 
 
 def test_two_columns_with_same_meaning_rejected(data_dir: Path) -> None:
@@ -260,6 +306,7 @@ def test_cleaning_counts(data_dir: Path) -> None:
         "dropped_emoji_only": 1,
         "dropped_duplicates": 1,
         "bad_dates": 0,
+        "no_video_id": 0,
         "kept": 3,
     }
 
