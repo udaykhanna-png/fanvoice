@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:8000 http://localhost:8000; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:8000 http://localhost:8000; base-uri 'none'; form-action 'none'">
   <title>FanVoice</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -18,8 +18,12 @@
         <p class="tagline">What does your audience want you to make next?</p>
       </div>
     </div>
-    <div id="backend-status" class="pill" role="status" aria-live="polite">Connecting…</div>
+    <div class="pills">
+      <div id="model-status" class="pill" role="status" aria-live="polite">Checking the AI model…</div>
+      <div id="backend-status" class="pill" role="status" aria-live="polite">Connecting…</div>
+    </div>
   </header>
+  <p id="model-note" class="warns" role="status" hidden></p>
 
   <section class="controls" aria-label="Controls">
     <label>Show results from
@@ -41,6 +45,9 @@
     <div class="sorter">
       <label>Sort with
         <select id="sorter-select"></select>
+      </label>
+      <label>How many
+        <select id="amount-select"></select>
       </label>
       <button id="sort-button" type="button" class="primary">Sort comments</button>
     </div>

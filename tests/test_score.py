@@ -557,3 +557,29 @@ def test_cli_errors_are_clear(tmp_path: Path, capsys: pytest.CaptureFixture[str]
         score_module.main(["--synthetic", "--real"])
     with pytest.raises(SystemExit):
         score_module.main([])
+
+
+# --- labelled_ids (used to sort only the labelled comments) -----------------------------------------
+
+
+def test_labelled_ids_lists_each_labelled_comment_once_in_file_order(tmp_path: Path) -> None:
+    path = tmp_path / "labels.csv"
+    pd.DataFrame({"comment_id": ["b", " a ", "b", "", "c"], "label": ["praise"] * 5}).to_csv(path, index=False)
+    assert score_module.labelled_ids(path, tmp_path) == ["b", "a", "c"]
+
+
+def test_labelled_ids_refuses_the_answer_key_and_other_folders(tmp_path: Path) -> None:
+    key = tmp_path / "intended.csv"
+    pd.DataFrame({"comment_id": ["a"], "intended_group": ["praise"]}).to_csv(key, index=False)
+    with pytest.raises(score_module.ScoreError, match="intended"):
+        score_module.labelled_ids(key, tmp_path)
+    with pytest.raises(score_module.ScoreError, match="inside the data folder"):
+        score_module.labelled_ids(key, tmp_path / "elsewhere")
+
+
+def test_labelled_ids_does_not_change_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "labels.csv"
+    pd.DataFrame({"comment_id": ["a"], "label": ["spam"]}).to_csv(path, index=False)
+    before = path.read_bytes()
+    score_module.labelled_ids(path, tmp_path)
+    assert path.read_bytes() == before

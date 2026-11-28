@@ -3,6 +3,8 @@ Ollama or the network, and every results file lives in tmp_path.
 """
 
 import re
+import threading
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -373,3 +375,101 @@ def test_sorter_never_types_a_group_name() -> None:
     for group in GROUPS:
         assert f'"{group}"' not in source
         assert f"'{group}'" not in source
+
+
+# --- several comments at the same time ----------------------------------------------------------
+
+
+def _table(n: int) -> pd.DataFrame:
+    return pd.DataFrame({
+        "comment_id": [f"c{i}" for i in range(n)],
+        "text": [f"comment number {i}" for i in range(n)],
+        "is_mixed_language": [i % 3 == 0 for i in range(n)],
+    })
+
+
+def _by_text(monkeypatch: pytest.MonkeyPatch, delay: float = 0.0) -> list[str]:
+    """A fake model whose answer depends on the comment, so a mix-up between comments shows."""
+    answers = ["praise", "question", "complaint", "spam"]
+    seen: list[str] = []
+
+    def fake(prompt: str, model: str | None = None) -> str:
+        number = int(re.search(r"comment number (\d+)", prompt.rsplit("Comment:", 1)[1]).group(1))
+        seen.append(threading.current_thread().name)
+        time.sleep(delay)
+        return answers[number % 4]
+
+    monkeypatch.setattr(sorter, "ask_model", fake)
+    return seen
+
+
+@pytest.mark.parametrize("workers", [2, 4, 8])
+def test_workers_give_the_same_groups_and_the_same_file_as_one_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, workers: int
+) -> None:
+    _by_text(monkeypatch)
+    table = _table(23)
+    one, many = tmp_path / "one.csv", tmp_path / "many.csv"
+    first = sort_comments(table, results_path=one, workers=1)
+    second = sort_comments(table, results_path=many, workers=workers)
+    assert first.tolist() == second.tolist()
+    assert one.read_bytes() == many.read_bytes()
+
+
+def test_workers_really_run_at_the_same_time(monkeypatch: pytest.MonkeyPatch, results: Path) -> None:
+    threads = _by_text(monkeypatch, delay=0.05)
+    started = time.perf_counter()
+    sort_comments(_table(12), results_path=results, workers=4)
+    assert time.perf_counter() - started < 12 * 0.05 * 0.6
+    assert len(set(threads)) > 1 and all(name.startswith("fanvoice-ask") for name in threads)
+
+
+def test_one_worker_stays_on_the_calling_thread(monkeypatch: pytest.MonkeyPatch, results: Path) -> None:
+    threads = _by_text(monkeypatch)
+    sort_comments(_table(5), results_path=results)
+    assert set(threads) == {threading.current_thread().name}
+
+
+def test_workers_skip_saved_rows_and_send_a_repeated_id_once(
+    monkeypatch: pytest.MonkeyPatch, results: Path
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(sorter, "ask_model", lambda prompt, model=None: calls.append(prompt) or "other")
+    pd.DataFrame([["c1", "spam", False, "gemma4:e4b"]], columns=RESULT_COLUMNS).to_csv(results, index=False)
+    table = pd.DataFrame({"comment_id": ["c1", "c2", "c2", "c3"], "text": ["a", "b", "b", "c"]})
+    assert sort_comments(table, results_path=results, workers=3).tolist() == ["spam", "other", "other", "other"]
+    assert len(calls) == 2
+    assert read_results(results)["comment_id"].tolist() == ["c1", "c2", "c3"]
+
+
+def test_workers_do_not_ask_the_model_for_an_empty_comment(
+    monkeypatch: pytest.MonkeyPatch, results: Path
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(sorter, "ask_model", lambda prompt, model=None: calls.append(prompt) or "praise")
+    table = pd.DataFrame({"comment_id": ["a", "b", "c"], "text": ["", None, "nice"]})
+    assert sort_comments(table, results_path=results, workers=3).tolist() == ["other", "other", "praise"]
+    assert len(calls) == 1
+
+
+def test_a_failed_call_keeps_the_answers_before_it_and_raises(
+    monkeypatch: pytest.MonkeyPatch, results: Path
+) -> None:
+    def fake(prompt: str, model: str | None = None) -> str:
+        if "comment number 5" in prompt.rsplit("Comment:", 1)[1]:
+            raise AIError("model off")
+        return "praise"
+
+    monkeypatch.setattr(sorter, "ask_model", fake)
+    with pytest.raises(AIError):
+        sort_comments(_table(12), results_path=results, workers=3)
+    assert read_results(results)["comment_id"].tolist() == ["c0", "c1", "c2", "c3", "c4"]
+
+
+@pytest.mark.parametrize("workers", [0, 9, -1, 2.5, True, "2", None])
+def test_a_bad_worker_count_is_refused_before_anything_is_asked(
+    fake_model: FakeModel, results: Path, workers: object
+) -> None:
+    with pytest.raises(ValueError, match="workers"):
+        sort_comments(_table(3), results_path=results, workers=workers)  # type: ignore[arg-type]
+    assert fake_model.calls == [] and not results.exists()

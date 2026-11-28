@@ -10,6 +10,7 @@ environment or from the project's .env file. Default: gemma4:e4b.
 """
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -27,6 +28,9 @@ OLLAMA_HOST: str = "http://127.0.0.1:11434"
 TEMPERATURE: float = 0
 SEED: int = 42
 TIMEOUT_SECONDS: float = 120
+# Keep the model in memory between calls, so a pause in sorting does not mean a slow reload.
+KEEP_ALIVE: str = "30m"
+STATUS_TIMEOUT_SECONDS: float = 3
 
 ENV_FILE: Path = Path(__file__).resolve().parent.parent / ".env"
 
@@ -74,6 +78,7 @@ def ask_model(prompt: str, model: str | None = None) -> str:
             model=name,
             messages=[{"role": "user", "content": prompt}],
             options={"temperature": TEMPERATURE, "seed": SEED},
+            keep_alive=KEEP_ALIVE,
         )
     except ConnectionError:
         # The ollama package raises the built-in ConnectionError when nothing
@@ -104,3 +109,53 @@ def ask_model(prompt: str, model: str | None = None) -> str:
 
     content = response.message.content
     return content if content is not None else ""
+
+
+def check_ollama() -> dict[str, object]:
+    """Ask Ollama which of the allowed models are installed. Sends no prompt.
+
+    Returns {"running": bool, "installed": [names from ALLOWED_MODELS, in that order]}.
+    Never raises: if Ollama cannot be reached, running is False.
+    """
+    client = ollama.Client(
+        host=OLLAMA_HOST, timeout=STATUS_TIMEOUT_SECONDS, follow_redirects=False
+    )
+    try:
+        listed = client.list()
+    except (ConnectionError, ollama.ResponseError, httpx.HTTPError, OSError):
+        return {"running": False, "installed": []}
+    names = {str(item.model) for item in listed.models if item.model}
+    return {"running": True, "installed": [name for name in ALLOWED_MODELS if name in names]}
+
+
+@dataclass(frozen=True)
+class Readiness:
+    """Whether sorting can start, said in one plain sentence (no comment text, no prompt)."""
+    running: bool
+    installed: tuple[str, ...]
+    default_model: str | None
+    ready: bool
+    message: str
+
+
+def readiness() -> Readiness:
+    """Is Ollama running and is the model chosen in FANVOICE_MODEL installed? Sends no prompt."""
+    found = check_ollama()
+    running = bool(found["running"])
+    installed = tuple(str(name) for name in found["installed"])  # type: ignore[union-attr]
+    try:
+        default: str | None = get_model_name()
+        problem = None
+    except AIError as err:
+        default, problem = None, str(err)[:MAX_ERROR_CHARS]
+
+    if not running:
+        message = "Ollama is not running. Open the Ollama app (or run 'ollama serve'), then try again."
+    elif problem is not None:
+        message = problem
+    elif default not in installed:
+        message = f"The model {default} is not installed. Run: ollama pull {default}"
+    else:
+        message = f"Ready: Ollama is running and {default} is installed."
+    ready = running and problem is None and default in installed
+    return Readiness(running, installed, default, ready, message)

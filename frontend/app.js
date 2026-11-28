@@ -4,17 +4,27 @@
  * any AI, hold a key, or put API text into the page as HTML. All text goes in through textContent.
  * The only arithmetic is for display: number formatting, bar widths, colour strength, count-up.
  *
- * Routes used: POST /sort, GET /sort/status, GET /results, GET /report, GET /score.
+ * Routes used: POST /sort, GET /sort/status, GET /results, GET /report, GET /score, GET /status.
  */
 "use strict";
 
 (function () {
   const API_HOST = location.hostname === "localhost" ? "localhost" : "127.0.0.1";
-  const API_BASE = "http://" + API_HOST + ":8000";
+  // Served by the backend (the normal way): the same address. The old way, a page on :8080, calls :8000.
+  const API_BASE = location.port === "8080" ? "http://" + API_HOST + ":8000" : "";
   const START_COMMAND = ".venv/bin/python -m backend.main";
 
   const RESULT_MODELS = ["gemma4:e4b", "gemma4:e2b", "logreg", "xgboost"];
   const SORT_MODELS = ["gemma4:e4b", "gemma4:e2b"];
+  // What "How many" can ask the backend for. A random sample is the same every time (fixed seed).
+  const AMOUNTS = [
+    { value: "random-300", label: "A sample of 300 comments", body: { pick: "random", limit: 300 } },
+    { value: "random-1000", label: "A sample of 1,000 comments", body: { pick: "random", limit: 1000 } },
+    { value: "all", label: "All comments", body: {} },
+  ];
+  const LABELLED_AMOUNT = { value: "labelled", label: "Only the hand-labelled comments", body: { pick: "labelled" } };
+  const LIVE_REFRESH_EVERY = 8; // polls (about 1 second each) between refreshes of the numbers while sorting
+
   const MODEL_KIND = { gemma: "Gemma, local model", ml: "Classical ML, out-of-fold", baseline: "Baseline, not a model" };
 
   // One colour per group, by its position in the backend's fixed group order.
@@ -32,6 +42,7 @@
   let sortTimer = null;
   let retryTimer = null;
   let busyRefresh = false;
+  let pollsSinceRefresh = 0;
 
   // ---------- small helpers ----------
 
@@ -199,8 +210,10 @@
   }
 
   function showProblem(id, problem, retry) {
-    if (problem.code === "no_results" || problem.code === "no_data_file") {
-      showState(id, "", problem.message + " Click “Sort comments” to create them.");
+    if (problem.code === "no_results") {
+      showState(id, "", "No results yet. Click “Sort comments” to create them.");
+    } else if (problem.code === "no_data_file") {
+      showState(id, "", problem.message);
     } else {
       showState(id, "error", problem.message, retry);
     }
@@ -458,13 +471,13 @@
     );
   }
 
-  async function loadResults() {
+  async function fetchResults(quiet) {
     const query = new URLSearchParams({
       model: $("#model-select").value,
       period: $("#period-select").value,
       top_n: $("#topn-select").value,
     });
-    allResultStates("loading", "Loading…");
+    if (!quiet) allResultStates("loading", "Loading…");
     try {
       const data = await api("/results?" + query.toString());
       applyLabel(data);
@@ -475,8 +488,13 @@
       renderCoverage(data);
     } catch (problem) {
       if (problem.code === "offline") throw problem;
+      if (quiet) return; // a refresh while sorting never replaces what is shown with an error
       for (const id of RESULT_SECTIONS) showProblem(id, problem, loadResults);
     }
+  }
+
+  function loadResults() {
+    return fetchResults(false);
   }
 
   // ---------- the creator brief ----------
@@ -669,6 +687,48 @@
     }
   }
 
+  // ---------- is the AI model ready? ----------
+
+  function setAmountOptions(labelsSet) {
+    const select = document.getElementById("amount-select");
+    const wanted = labelsSet ? [...AMOUNTS, LABELLED_AMOUNT] : AMOUNTS;
+    const chosen = select.value;
+    clear(select);
+    for (const amount of wanted) {
+      const option = el("option", { value: amount.value, text: amount.label });
+      if (amount.value === chosen) option.selected = true;
+      select.append(option);
+    }
+  }
+
+  function renderModelStatus(status) {
+    const pill = document.getElementById("model-status");
+    const note = document.getElementById("model-note");
+    applyLabel(status);
+    if (status.can_sort) {
+      pill.textContent = "AI model ready: " + status.default_model;
+      pill.className = "pill ok";
+      note.hidden = true;
+    } else {
+      pill.textContent = "AI model not ready";
+      pill.className = "pill bad";
+      note.textContent = status.message + " Showing saved results still works.";
+      note.hidden = false;
+    }
+    setAmountOptions(status.labels_file_set);
+  }
+
+  async function loadModelStatus() {
+    try {
+      renderModelStatus(await api("/status"));
+    } catch (problem) {
+      if (problem.code === "offline") throw problem;
+      const pill = document.getElementById("model-status");
+      pill.textContent = "AI model: unknown";
+      pill.className = "pill";
+    }
+  }
+
   // ---------- sorting ----------
 
   function sortUi(status) {
@@ -679,7 +739,7 @@
     if (status.state === "running") {
       wrap.hidden = false;
       fill.style.width = (status.total ? Math.min(100, (status.processed / status.total) * 100) : 0) + "%";
-      text.textContent = "Sorting with " + status.model + ": " + fmtInt(status.processed) + " of " + fmtInt(status.total) + " comments.";
+      text.textContent = "Sorting with " + status.model + ": " + fmtInt(status.processed) + " of " + fmtInt(status.total) + " comments. The numbers below update as it goes.";
       button.setAttribute("aria-busy", "true");
     } else {
       button.removeAttribute("aria-busy");
@@ -701,7 +761,13 @@
       sortUi(status);
       if (status.state === "running") {
         sortTimer = setTimeout(pollSort, 1000);
+        pollsSinceRefresh += 1;
+        if (pollsSinceRefresh >= LIVE_REFRESH_EVERY && status.processed > 0) {
+          pollsSinceRefresh = 0;
+          await fetchResults(true);
+        }
       } else if (status.state === "done") {
+        pollsSinceRefresh = 0;
         await refreshResultsAndScores();
       }
     } catch (problem) {
@@ -711,8 +777,11 @@
 
   async function startSort() {
     const model = $("#sorter-select").value;
+    const amount = [...AMOUNTS, LABELLED_AMOUNT].find((item) => item.value === $("#amount-select").value) || AMOUNTS[0];
+    pollsSinceRefresh = 0;
     try {
-      const status = await api("/sort", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }) });
+      const request = Object.assign({ model }, amount.body);
+      const status = await api("/sort", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
       sortUi(status);
       sortTimer = setTimeout(pollSort, 800);
     } catch (problem) {
@@ -736,6 +805,8 @@
 
   function goOffline() {
     setBackend(false, "Backend not running");
+    document.getElementById("model-status").textContent = "AI model: unknown";
+    document.getElementById("model-status").className = "pill";
     allResultStates("error", "The backend is not running.");
     showState("scores", "error", "The backend is not running.");
     showState("report", "error", "The backend is not running.");
@@ -753,7 +824,7 @@
       applyLabel(status);
       sortUi(status);
       if (status.state === "running") sortTimer = setTimeout(pollSort, 1000);
-      await refreshResultsAndScores();
+      await Promise.all([loadModelStatus(), refreshResultsAndScores()]);
     } catch (problem) {
       if (problem.code === "offline") goOffline();
       else setBackend(false, problem.message);
@@ -773,6 +844,7 @@
   function start() {
     fillSelect($("#model-select"), RESULT_MODELS, RESULT_MODELS[0]);
     fillSelect($("#sorter-select"), SORT_MODELS, SORT_MODELS[0]);
+    setAmountOptions(false);
     for (const id of ["model-select", "period-select", "topn-select"]) {
       document.getElementById(id).addEventListener("change", () => {
         loadResults().catch(goOffline);

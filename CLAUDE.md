@@ -169,15 +169,18 @@ Steps 7–9 need the hand-labelled comments. Until the 300 labels exist, test th
 
 ## Setup notes
 
-- Run the page: `.venv/bin/python -m backend.main`, then `.venv/bin/python -m http.server 8080 --bind 127.0.0.1 --directory frontend`,
-  and open `http://127.0.0.1:8080`.
+- Run the page: double-click `start.command`, or `.venv/bin/python -m backend.main --open`. The backend serves the page too,
+  so one address does everything: `http://127.0.0.1:8000`. (The old way, `http.server` on 8080, still works.)
+- Speed (measured 2026-11-28, 16 GB Mac): `gemma4:e4b` about 1.2 comments/s, `gemma4:e2b` about 5.5 comments/s (48-comment
+  runs). More workers (`FANVOICE_SORT_WORKERS`) gave no gain here: Ollama answers one request at a time on this Mac.
+  Use the page's "How many" menu (a sample of 300) for a quick look; sorting again continues where it stopped.
 - XGBoost on macOS needs the OpenMP library: `brew install libomp`, or `import xgboost` fails.
 - `/score` stays "not available" until `FANVOICE_LABELS_FILE` (a file name inside `data/`) is set in `.env`
   to the finished hand labels.
 
 ## Current status
 
-- [x] Build steps 1–13 built and tested (`backend/`, `frontend/`, 639 tests). The page is checked by hand in a browser, not by JS tests.
+- [x] Build steps 1–13 built and tested (`backend/`, `frontend/`, 706 tests). The page is checked by hand in a browser, not by JS tests.
 - [ ] Hand labels (`data/labels.csv`) do not exist yet: train, predict and score have only run on tiny fake data
 
 - [x] Repo, `.venv` and `requirements.txt` set up

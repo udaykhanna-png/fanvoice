@@ -250,3 +250,45 @@ def test_only_local_gemma_models_allowed() -> None:
     assert ai.ALLOWED_MODELS == ("gemma4:e4b", "gemma4:e2b")
     assert ai.DEFAULT_MODEL in ai.ALLOWED_MODELS
     assert ai.OLLAMA_HOST.startswith("http://127.0.0.1:")
+
+
+# --- Keeping the model loaded, and asking what is installed (no prompt) -------------------------
+
+
+def test_the_model_is_kept_loaded_between_calls(fake_ollama: FakeOllama) -> None:
+    fake_ollama.reply_with("praise")
+    ask_model("Sort this comment.")
+    assert fake_ollama.sent_body()["keep_alive"] == ai.KEEP_ALIVE == "30m"
+
+
+def _tags(*names: str):
+    body = {"models": [{"model": name, "name": name, "size": 1, "digest": "x"} for name in names]}
+    return lambda request: httpx.Response(200, json=body)
+
+
+def test_check_ollama_lists_only_the_allowed_models_in_the_allowed_order(fake_ollama: FakeOllama) -> None:
+    fake_ollama.handler = _tags("llama3:8b", "gemma4:e2b", "gemma4:e4b")
+    assert ai.check_ollama() == {"running": True, "installed": ["gemma4:e4b", "gemma4:e2b"]}
+    assert len(fake_ollama.requests) == 1
+    assert fake_ollama.requests[0].method == "GET" and not fake_ollama.requests[0].content
+
+
+def test_check_ollama_with_no_models_installed(fake_ollama: FakeOllama) -> None:
+    fake_ollama.handler = _tags()
+    assert ai.check_ollama() == {"running": True, "installed": []}
+
+
+def test_check_ollama_when_it_is_not_running(fake_ollama: FakeOllama) -> None:
+    fake_ollama.fail_with(httpx.ConnectError("refused"))
+    assert ai.check_ollama() == {"running": False, "installed": []}
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("dropped")])
+def test_check_ollama_never_raises(fake_ollama: FakeOllama, error: Exception) -> None:
+    fake_ollama.fail_with(error)
+    assert ai.check_ollama()["running"] is False
+
+
+def test_check_ollama_when_ollama_returns_an_error(fake_ollama: FakeOllama) -> None:
+    fake_ollama.status(500, "boom")
+    assert ai.check_ollama() == {"running": False, "installed": []}

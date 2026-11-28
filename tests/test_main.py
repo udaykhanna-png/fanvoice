@@ -117,6 +117,8 @@ def isolated(monkeypatch):
         raise AssertionError("a test tried to build a real Ollama client")
 
     monkeypatch.setattr(ai.ollama, "Client", no_client)
+    # The model server is "off" unless a test says otherwise (main() and /status both ask).
+    monkeypatch.setattr(ai, "check_ollama", lambda: {"running": False, "installed": []})
 
 
 @pytest.fixture
@@ -517,7 +519,7 @@ def test_sort_from_another_website_is_refused(client, data_dir, sort_model):
 def test_status_is_idle_before_any_sort(client):
     assert client.get("/sort/status").json() == {
         "synthetic": True, "banner": SYNTHETIC_BANNER, "state": "idle", "job_id": None, "model": None,
-        "processed": 0, "total": 0, "error_code": None, "error_message": None,
+        "pick": None, "processed": 0, "total": 0, "error_code": None, "error_message": None,
     }
 
 
@@ -926,3 +928,318 @@ def test_a_sort_never_touches_the_real_data_folder(client, data_dir, sort_model)
     wait_sort_finished(client)
     after = (real.exists(), real.stat().st_mtime_ns if real.exists() else None)
     assert before == after
+
+
+# --- Choosing which comments to sort (pick) -------------------------------------------------------
+
+def sorted_ids(data_dir: Path) -> list[str]:
+    path = data_dir / "results.csv"
+    return pd.read_csv(path, dtype=str)["comment_id"].tolist() if path.exists() else []
+
+
+def sort_and_wait(client, body: dict) -> dict:
+    response = client.post("/sort", json=body)
+    assert response.status_code == 202, response.text
+    return wait_sort_finished(client)
+
+
+def test_a_random_pick_needs_a_limit(client, data_dir, sort_model):
+    error = assert_error(client.post("/sort", json={"pick": "random"}), 422, "limit_needed")
+    assert "limit" in error["message"]
+    assert sort_model.calls == []
+
+
+def test_a_random_pick_takes_that_many_in_file_order_and_is_the_same_every_time(client, data_dir, sort_model):
+    status = sort_and_wait(client, {"model": E4B, "pick": "random", "limit": 4})
+    assert status["state"] == "done" and status["total"] == 4 and status["pick"] == "random"
+    first = sorted_ids(data_dir)
+    assert len(first) == 4 and len(set(first)) == 4
+    file_order = [row[0] for row in COMMENTS]
+    assert first == sorted(first, key=file_order.index)
+
+    (data_dir / "results.csv").unlink()
+    sort_and_wait(client, {"model": E4B, "pick": "random", "limit": 4})
+    assert sorted_ids(data_dir) == first
+
+
+def test_a_random_pick_is_not_just_the_first_comments(client, data_dir, sort_model):
+    sort_and_wait(client, {"model": E4B, "pick": "random", "limit": 4})
+    assert sorted_ids(data_dir) != ["c1", "c2", "c3", "c4"]
+
+
+def test_a_random_pick_bigger_than_the_file_sorts_everything(client, data_dir, sort_model):
+    status = sort_and_wait(client, {"model": E4B, "pick": "random", "limit": 500})
+    assert status["total"] == 10
+
+
+def test_the_default_pick_is_still_the_first_comments(client, data_dir, sort_model):
+    status = sort_and_wait(client, {"model": E4B, "limit": 3})
+    assert status["pick"] == "first" and sorted_ids(data_dir) == ["c1", "c2", "c3"]
+
+
+def test_a_bad_pick_is_refused(client, data_dir, sort_model):
+    assert_error(client.post("/sort", json={"pick": "newest"}), 422, "invalid_request")
+
+
+def test_picking_the_labelled_comments_without_a_labels_file_says_why(client, data_dir, sort_model):
+    error = assert_error(client.post("/sort", json={"pick": "labelled"}), 422, "no_labels")
+    assert "FANVOICE_LABELS_FILE" in error["message"]
+    assert sort_model.calls == []
+
+
+def test_picking_the_labelled_comments_with_a_missing_labels_file_says_why(data_dir, sort_model):
+    assert_error(score_client(data_dir).post("/sort", json={"pick": "labelled"}), 422, "no_labels")
+
+
+def test_the_labelled_pick_sorts_only_the_comments_that_have_a_label(data_dir, sort_model):
+    write_labels_file(data_dir, labels={"c2": "praise", "c5": "content request", "c9": "other", "zz": "spam"})
+    client = score_client(data_dir)
+    status = sort_and_wait(client, {"model": E4B, "pick": "labelled"})
+    assert status["total"] == 3 and status["pick"] == "labelled"
+    assert sorted_ids(data_dir) == ["c2", "c5", "c9"]
+
+
+def test_the_labelled_pick_obeys_the_limit(data_dir, sort_model):
+    write_labels_file(data_dir, labels={"c2": "praise", "c5": "content request", "c9": "other"})
+    sort_and_wait(score_client(data_dir), {"model": E4B, "pick": "labelled", "limit": 2})
+    assert sorted_ids(data_dir) == ["c2", "c5"]
+
+
+def test_the_labelled_pick_with_labels_for_other_comments_only_says_so(data_dir, sort_model):
+    write_labels_file(data_dir, labels={"nope1": "praise", "nope2": "spam"})
+    assert_error(score_client(data_dir).post("/sort", json={"pick": "labelled"}), 422, "no_comments")
+
+
+def test_the_labelled_pick_refuses_the_synthetic_answer_key(data_dir, sort_model):
+    pd.DataFrame({"comment_id": list(GROUP_OF), "intended_group": list(GROUP_OF.values())}).to_csv(
+        data_dir / "intended.csv", index=False)
+    error = assert_error(score_client(data_dir, labels_file="intended.csv").post("/sort", json={"pick": "labelled"}),
+                         422, "score_failed")
+    assert "intended" in error["message"]
+    assert sort_model.calls == []
+
+
+def test_the_labelled_pick_never_changes_the_labels_file(data_dir, sort_model):
+    path = write_labels_file(data_dir)
+    before = path.read_bytes()
+    sort_and_wait(score_client(data_dir), {"model": E4B, "pick": "labelled"})
+    assert path.read_bytes() == before
+
+
+# --- Several comments at once -----------------------------------------------------------------------
+
+def test_sort_workers_default_to_one_and_come_from_the_environment():
+    assert main.load_settings({}).sort_workers == 1
+    assert main.load_settings({"FANVOICE_SORT_WORKERS": "3"}).sort_workers == 3
+
+
+@pytest.mark.parametrize("value", ["0", "9", "-1", "two", "2.5"])
+def test_bad_worker_settings_stop_the_app_with_a_clear_message(value):
+    with pytest.raises(main.SettingsError, match="sort_workers|FANVOICE_SORT_WORKERS"):
+        main.load_settings({"FANVOICE_SORT_WORKERS": value})
+
+
+def test_sorting_with_workers_gives_the_same_results_file_as_one_worker(data_dir, sort_model, tmp_path):
+    def run(workers: int) -> bytes:
+        folder = tmp_path / f"w{workers}"
+        folder.mkdir()
+        write_comments(folder)
+        settings = main.Settings(data_dir=folder, comments_file="comments.csv", sort_workers=workers)
+        client = TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+        assert sort_and_wait(client, {"model": E4B})["state"] == "done"
+        return (folder / "results.csv").read_bytes()
+
+    assert run(1) == run(4)
+
+
+def test_workers_make_the_progress_chunks_bigger(data_dir, sort_model, monkeypatch):
+    monkeypatch.setattr(main, "SORT_CHUNK_SIZE", 2)
+    seen = []
+    real = sorter.sort_comments
+
+    def spy(table, **kwargs):
+        seen.append((len(table), kwargs["workers"]))
+        return real(table, **kwargs)
+
+    monkeypatch.setattr(sorter, "sort_comments", spy)
+    settings = main.Settings(data_dir=data_dir, comments_file="comments.csv", sort_workers=3)
+    client = TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+    sort_and_wait(client, {"model": E4B})
+    assert seen == [(6, 3), (4, 3)]
+
+
+# --- GET /status ---------------------------------------------------------------------------------------
+
+def server_has(monkeypatch, installed: list[str], running: bool = True) -> None:
+    monkeypatch.setattr(ai, "check_ollama", lambda: {"running": running, "installed": installed})
+
+
+def test_status_says_ready_when_the_model_is_installed(client, monkeypatch):
+    server_has(monkeypatch, [E4B, E2B])
+    body = client.get("/status").json()
+    assert body["can_sort"] is True and body["model_server_running"] is True
+    assert body["default_model"] == E4B
+    assert body["models"] == [{"name": E4B, "installed": True}, {"name": E2B, "installed": True}]
+    assert body["comments_file"] == "comments.csv" and body["comments_file_found"] is True
+    assert body["labels_file_set"] is False and body["sort_workers"] == 1
+    assert body["message"].startswith("Ready") and body["synthetic"] is True and body["banner"] == SYNTHETIC_BANNER
+
+
+def test_status_says_what_to_do_when_the_model_server_is_off(client, monkeypatch):
+    server_has(monkeypatch, [], running=False)
+    body = client.get("/status").json()
+    assert body["can_sort"] is False and body["model_server_running"] is False
+    assert "not running" in body["message"] and "ollama serve" in body["message"]
+
+
+def test_status_says_which_model_to_install(client, monkeypatch):
+    server_has(monkeypatch, [E2B])
+    body = client.get("/status").json()
+    assert body["can_sort"] is False
+    assert body["message"] == f"The model {E4B} is not installed. Run: ollama pull {E4B}"
+    assert body["models"][0] == {"name": E4B, "installed": False}
+
+
+def test_status_follows_the_model_setting(client, monkeypatch):
+    server_has(monkeypatch, [E2B])
+    monkeypatch.setenv(ai.MODEL_ENV_VAR, E2B)
+    body = client.get("/status").json()
+    assert body["can_sort"] is True and body["default_model"] == E2B
+
+
+def test_status_with_a_bad_model_setting_explains_it(client, monkeypatch):
+    server_has(monkeypatch, [E4B])
+    monkeypatch.setenv(ai.MODEL_ENV_VAR, "gpt-4")
+    body = client.get("/status").json()
+    assert body["can_sort"] is False and body["default_model"] is None
+    assert ai.MODEL_ENV_VAR in body["message"]
+
+
+def test_status_says_when_the_comments_file_is_missing(data_dir, monkeypatch):
+    server_has(monkeypatch, [E4B])
+    settings = main.Settings(data_dir=data_dir, comments_file="gone.csv")
+    body = TestClient(main.create_app(settings), base_url=HOST).get("/status").json()
+    assert body["can_sort"] is False and body["comments_file_found"] is False
+    assert body["message"].startswith("Ready") and "gone.csv was not found" in body["message"]
+
+
+def test_status_shows_no_comment_text_and_no_paths(client, monkeypatch, data_dir):
+    server_has(monkeypatch, [E4B])
+    text = client.get("/status").text
+    for secret in [*COMMENT_TEXTS, *USERNAMES, str(data_dir)]:
+        assert secret not in text
+
+
+# --- The page is served by the backend ------------------------------------------------------------
+
+def test_the_page_and_its_files_are_served_from_one_address(client):
+    for url, kind in [("/", "text/html"), ("/index.html", "text/html"), ("/app.js", "javascript"),
+                      ("/style.css", "text/css"), ("/vendor/chart.umd.min.js", "javascript")]:
+        response = client.get(url)
+        assert response.status_code == 200, url
+        assert kind in response.headers["content-type"], url
+        assert response.headers["cache-control"] == "no-cache"
+    assert client.get("/").content == (main.FRONTEND_DIR / "index.html").read_bytes()
+    assert client.get("/app.js").content == (main.FRONTEND_DIR / "app.js").read_bytes()
+
+
+def test_only_page_files_are_served_never_data_or_code(client, data_dir):
+    for url in ["/data/results.csv", "/results.csv", "/comments.csv", "/backend/main.py", "/main.py", "/.env",
+                "/../.env", "/%2e%2e/.env", "/vendor/", "/vendor", "/frontend/app.js", "/RULES.md", "/CLAUDE.md"]:
+        response = client.get(url)
+        assert response.status_code in (404, 405), url
+        assert "SECRETTEXT" not in response.text and "narwhal" not in response.text
+
+
+def test_wrong_methods_on_page_files_are_refused(client):
+    assert_error(client.post("/app.js", json={}), 405, "method_not_allowed")
+    assert_error(client.get("/sort"), 405, "method_not_allowed")
+
+
+def test_the_page_serving_never_hides_an_api_route(client, sorted_data):
+    assert client.get("/results").status_code == 200
+    assert client.get("/sort/status").status_code == 200
+    assert client.get("/status").status_code == 200
+
+
+def test_only_frontend_page_files_are_picked_up(data_dir, tmp_path):
+    folder = tmp_path / "site"
+    (folder / "vendor").mkdir(parents=True)
+    (folder / "index.html").write_text("<p>home</p>")
+    (folder / "app.js").write_text("// js")
+    (folder / "vendor" / "lib.js").write_text("// lib")
+    (folder / "notes.txt").write_text("private notes")
+    (folder / "data.csv").write_text("a,b")
+    (folder / ".secret.js").write_text("// hidden")
+    (folder / "link.js").symlink_to(data_dir / "comments.csv")
+    settings = main.Settings(data_dir=data_dir, comments_file="comments.csv", frontend_dir=folder)
+    site = TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+    assert site.get("/").text == "<p>home</p>"
+    assert site.get("/vendor/lib.js").status_code == 200
+    for url in ["/notes.txt", "/data.csv", "/.secret.js", "/link.js"]:
+        assert site.get(url).status_code == 404, url
+
+
+def test_a_missing_frontend_folder_does_not_stop_the_api(data_dir, tmp_path):
+    settings = main.Settings(data_dir=data_dir, comments_file="comments.csv", frontend_dir=tmp_path / "nope")
+    site = TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+    assert site.get("/sort/status").status_code == 200
+    assert_error(site.get("/"), 404, "not_found")
+
+
+def test_sorting_from_the_page_the_backend_serves_is_allowed(client, data_dir, sort_model):
+    # The browser sends the page's own address as Origin.
+    assert client.post("/sort", json={"model": E4B}, headers={"Origin": HOST}).status_code == 202
+    wait_sort_finished(client)
+
+
+def test_sorting_from_another_site_is_still_refused_with_a_matching_host_trick(client, data_dir, sort_model):
+    for origin in ["http://evil.example", "http://127.0.0.1.evil.example", "https://127.0.0.1", "null"]:
+        assert_error(client.post("/sort", json={}, headers={"Origin": origin}), 403, "origin_not_allowed")
+    assert sort_model.calls == []
+
+
+# --- The launcher --------------------------------------------------------------------------------------
+
+class FakeTimer:
+    started: list = []
+
+    def __init__(self, delay, function, args=()):
+        self.delay, self.function, self.args, self.daemon = delay, function, args, False
+
+    def start(self):
+        FakeTimer.started.append(self)
+
+
+def run_launcher(monkeypatch, argv):
+    FakeTimer.started = []
+    seen = []
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=lambda *a, **k: seen.append(k)))
+    monkeypatch.setattr(main.threading, "Timer", FakeTimer)
+    assert main.main(argv) == 0
+    return seen
+
+
+def test_the_launcher_says_where_the_page_is_and_whether_the_model_is_ready(monkeypatch, capsys):
+    server_has(monkeypatch, [E4B])
+    run_launcher(monkeypatch, ["--port", "9001"])
+    out = capsys.readouterr().out
+    assert "Ready" in out and "http://127.0.0.1:9001" in out
+    assert FakeTimer.started == []
+
+
+def test_the_launcher_tells_you_what_to_do_when_the_model_server_is_off(monkeypatch, capsys):
+    server_has(monkeypatch, [], running=False)
+    run_launcher(monkeypatch, [])
+    assert "not running" in capsys.readouterr().out
+
+
+def test_open_opens_the_page_in_the_browser_after_a_moment(monkeypatch):
+    server_has(monkeypatch, [E4B])
+    opened = []
+    monkeypatch.setattr(main.webbrowser, "open", lambda url: opened.append(url))
+    seen = run_launcher(monkeypatch, ["--open", "--port", "9002"])
+    (timer,) = FakeTimer.started
+    assert timer.function is main.webbrowser.open and timer.args == ("http://127.0.0.1:9002",)
+    assert timer.daemon is True and timer.delay > 0
+    assert opened == [] and seen[0]["host"] == "127.0.0.1"

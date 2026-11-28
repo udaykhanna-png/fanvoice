@@ -199,6 +199,19 @@ def load_labels(path: str | Path, data_dir: Path = DATA_DIR, smoke_test: bool = 
     return labels
 
 
+def labelled_ids(path: str | Path, data_dir: Path = DATA_DIR) -> list[str]:
+    """The comment ids that have a row in the hand labels file (read-only), in file order, no repeats.
+
+    Used to sort only the labelled comments. Same refusals as load_labels (the answer key is refused).
+    """
+    labels = load_labels(path, data_dir)
+    seen: dict[str, None] = {}
+    for comment_id in labels["comment_id"].astype(str).str.strip():
+        if comment_id:
+            seen.setdefault(comment_id, None)
+    return list(seen)
+
+
 def check_labels(labels: pd.DataFrame, strict: bool = False) -> LabelCheck:
     """Find blank, misspelt and duplicate labels. Report them by id; never drop them silently.
 

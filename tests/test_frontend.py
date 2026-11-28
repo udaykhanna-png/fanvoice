@@ -22,9 +22,9 @@ CHART = VENDOR / "chart.umd.min.js"
 CHART_SHA256 = "3f288f4f26882c26b58931fb586a9b4f30370b5de38d69dc005b0bd05b08e113"
 
 SECTIONS = ["hero", "groups", "complaints", "trends", "report", "scores", "coverage"]
-CONTROLS = ["model-select", "period-select", "topn-select", "sorter-select", "sort-button",
-            "refresh-button", "report-button", "backend-status", "synthetic-banner"]
-ROUTES = {"/sort", "/sort/status", "/results", "/report", "/score"}
+CONTROLS = ["model-select", "period-select", "topn-select", "sorter-select", "amount-select", "sort-button",
+            "refresh-button", "report-button", "backend-status", "model-status", "model-note", "synthetic-banner"]
+ROUTES = {"/sort", "/sort/status", "/results", "/report", "/score", "/status"}
 
 
 class Page(HTMLParser):
@@ -126,11 +126,12 @@ def test_no_inline_scripts_styles_or_event_handlers_in_the_html() -> None:
 
 
 def test_a_content_security_policy_allows_only_the_page_and_the_local_api() -> None:
+    # 'self' is the backend that serves the page; the two :8000 addresses are for the older page on :8080.
     policy = re.search(r'http-equiv="Content-Security-Policy" content="([^"]+)"', HTML).group(1)
     assert "default-src 'none'" in policy and "script-src 'self'" in policy
     assert "unsafe-inline" not in policy and "unsafe-eval" not in policy
     connect = re.search(r"connect-src ([^;]+)", policy).group(1).split()
-    assert sorted(connect) == ["http://127.0.0.1:8000", "http://localhost:8000"]
+    assert sorted(connect) == ["'self'", "http://127.0.0.1:8000", "http://localhost:8000"]
 
 
 def test_the_css_loads_nothing_from_outside() -> None:
@@ -141,12 +142,13 @@ def test_the_css_loads_nothing_from_outside() -> None:
 def test_the_script_talks_only_to_the_local_backend() -> None:
     code = re.sub(r"/\*.*?\*/", "", JS, flags=re.S)
     assert "https://" not in code
-    assert code.count("http://") == 1 and 'const API_BASE = "http://" + API_HOST + ":8000";' in code
+    assert code.count("http://") == 1
+    assert 'const API_BASE = location.port === "8080" ? "http://" + API_HOST + ":8000" : "";' in code
     assert 'API_HOST = location.hostname === "localhost" ? "localhost" : "127.0.0.1"' in JS
     assert '":8000"' in JS
 
 
-def test_only_the_five_backend_routes_are_called() -> None:
+def test_only_the_six_backend_routes_are_called() -> None:
     called = set(re.findall(r'api\(\s*"(/[a-z/]+)', JS))
     assert called == ROUTES
 
@@ -198,3 +200,23 @@ def test_the_page_never_shows_a_perfect_score_it_did_not_get() -> None:
 @pytest.mark.parametrize("word", ["successfully", "simply", "leverage", "seamless"])
 def test_no_filler_words_in_the_page(word: str) -> None:
     assert word not in HTML.lower() and word not in JS.lower()
+
+
+# --- Choosing how many comments to sort ---------------------------------------------------------------
+
+
+def test_how_many_asks_the_backend_to_pick_and_never_picks_in_the_page() -> None:
+    assert 'pick: "random"' in JS and 'pick: "labelled"' in JS
+    for banned in ("Math.random", "shuffle"):
+        assert banned not in JS, banned
+
+
+def test_the_numbers_refresh_while_sorting_without_replacing_them_with_errors() -> None:
+    assert "LIVE_REFRESH_EVERY" in JS and "fetchResults(true)" in JS
+    assert "if (quiet) return;" in JS
+    # The retry button gets a click event as its argument, so it must not be able to switch quiet mode on.
+    assert "function loadResults() {\n    return fetchResults(false);" in JS
+
+
+def test_the_page_says_when_the_ai_model_is_not_ready() -> None:
+    assert "AI model not ready" in JS and "Showing saved results still works." in JS

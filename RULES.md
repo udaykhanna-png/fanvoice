@@ -83,6 +83,8 @@
 - Send one prompt to `gemma4:e4b` (or `gemma4:e2b`) through the `ollama` package.
 - Read the model name from one setting.
 - Return the model's raw text reply.
+- **(added)** Keep the model loaded between calls (`keep_alive`), so a pause does not mean a slow reload.
+- **(added)** Ask Ollama which of the two allowed models are installed (`check_ollama`, `readiness`). This sends no prompt, and says in one plain sentence what to do if Ollama is off or a model is missing.
 
 **Never**
 - Call any paid or hosted AI service.
@@ -105,6 +107,7 @@
 - Ask `ai.py` for the answer.
 - Check the answer is exactly one of the 7 groups. If not, return `other`.
 - **(added)** Save each answer in a results file (`data/results.csv`) with the comment id and the model name. A comment already sorted by the same model is not sent again.
+- **(added)** Send several comments to the model at the same time (`workers`, 1 to 8, default 1). Only the model calls run in threads; answers are saved one at a time, in the same order as with one worker. **Measured 2026-11-28 on the team Mac (16 GB, `gemma4:e4b`): no speed-up, because Ollama chose to answer one request at a time (`parallel=1`). In one of five parallel runs (48 comments each) one answer differed from the one-at-a-time answer, so a run with more than one worker is not guaranteed to match a run with one. Keep the default of 1 for any run whose answers will be scored.**
 
 **Never**
 - Accept a group name that is not in `groups.py`.
@@ -286,7 +289,11 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 **Job:** The API the frontend calls. It connects the other files.
 
 **Allowed**
-- Routes: `POST /sort`, `GET /results`, `GET /score`, **(added)** `GET /report`.
+- Routes: `POST /sort`, `GET /results`, `GET /score`, **(added)** `GET /report`, **(added)** `GET /status` (can sorting start? one plain sentence; asks `ai.py`, sends no prompt).
+- **(added)** `POST /sort` can pick the comments: `pick` is `first` (default), `random` (needs `limit`; same sample every time, fixed seed) or `labelled` (only comments that have a row in the hand labels file; read through `score.py`, which refuses the answer key; never changes the labels). Sorting a sample does not edit the labels and is not a "look at the AI's answers" step.
+- **(added)** Serve the page: `GET /` and one exact `GET` route for each `.html`, `.js`, `.css` and `.md` file inside `frontend/` (no catch-all, no folder listing, no hidden files, no symlinks, never `data/`). The page and the API then share one address, `http://127.0.0.1:8000`; a `POST /sort` is accepted from that same address or from the old `:8080` page.
+- **(added)** Setting `FANVOICE_SORT_WORKERS` (default 1, see the sorter section).
+- **(added)** `python -m backend.main --open` opens the page in the browser. `start.command` (double-click on a Mac) does the same.
 - `GET /results` returns the counted tables from `counts.py`: group counts, top requests, complaints per video, trend.
 - Input and output checked with Pydantic models.
 - Allow requests only from the local frontend address.
@@ -307,7 +314,8 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 **Job:** Show the results. Nothing else.
 
 **Allowed**
-- Call the backend routes.
+- Call the backend routes (including **(added)** `GET /status`, to show whether the AI model is ready, and a "How many" menu that sends `pick` and `limit` to `POST /sort`).
+- **(added)** While a sort runs, refresh the numbers every few seconds from what is saved so far. A refresh never replaces what is shown with an error.
 - Show tables and charts using Chart.js, kept as a pinned copy inside `frontend/` so the page works offline.
 - **(added)** Show a clear "Synthetic data" banner while synthetic data is in use.
 

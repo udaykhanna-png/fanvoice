@@ -57,6 +57,8 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.9em;
 .pill { padding: 5px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); font-size: 0.9rem; }
 .pill.ok { color: var(--accent); border-color: var(--accent); }
 .pill.bad { color: var(--danger); border-color: var(--danger); }
+.pills { display: flex; gap: 8px; flex-wrap: wrap; }
+#model-note { margin: 0 0 12px; }
 
 /* Controls */
 .controls {

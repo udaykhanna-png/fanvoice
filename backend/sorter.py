@@ -11,6 +11,8 @@ This file never counts, never imports ollama and never prints comment text.
 Error messages name the comment id only.
 """
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
@@ -46,6 +48,9 @@ _EXAMPLE_PAIRS: list[tuple[str, str]] = [
     ("first", "Watching this at 3am for no reason"),
 ]
 EXAMPLES: dict[str, tuple[str, str]] = dict(zip(GROUPS, _EXAMPLE_PAIRS, strict=True))
+
+# How many comments may be sent to the model at the same time. 1 = one after another.
+MAX_WORKERS: int = 8
 
 # Characters stripped from the ends of the model's reply before checking it.
 _WRAPPERS: str = "\"'`*"
@@ -186,15 +191,29 @@ def sort_comment(comment_id: str, text: str, is_mixed_language: bool = False,
     return _sort_one(comment_id, text, is_mixed_language, name, cache, results_path)
 
 
+def _answer(text: object, model: str) -> str:
+    """The group for one comment. Asks the model only when there is text. Saves nothing."""
+    if _is_empty(text):
+        return FALLBACK_GROUP
+    return parse_answer(ask_model(build_prompt(str(text)), model=model))
+
+
 def sort_comments(table: pd.DataFrame, model: str | None = None,
-                  results_path: Path = RESULTS_PATH) -> pd.Series:
+                  results_path: Path = RESULTS_PATH, workers: int = 1) -> pd.Series:
     """Sort every row of the collector's table. Returns one group per row, same index.
 
     Reads the results file once. A comment id seen twice is sent to the model once.
+
+    With `workers` above 1 several comments are sent to the model at the same time. Only the
+    model calls run in threads: answers are saved here, one at a time, in the same order as with
+    one worker, so the results file looks the same either way. If a call fails, the answers
+    before it are kept and the error is raised, as with one worker.
     """
     missing = [col for col in ("comment_id", "text") if col not in table.columns]
     if missing:
         raise ValueError(f"The comment table is missing column(s): {', '.join(missing)}.")
+    if not isinstance(workers, int) or isinstance(workers, bool) or not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"workers must be a whole number from 1 to {MAX_WORKERS}.")
 
     name = _resolve_model(model)
     cache = _load_cache(results_path, name)
@@ -203,8 +222,29 @@ def sort_comments(table: pd.DataFrame, model: str | None = None,
     else:
         mixed = pd.Series(False, index=table.index)
 
-    groups = [
-        _sort_one(cid, text, bool(flag), name, cache, results_path)
-        for cid, text, flag in zip(table["comment_id"], table["text"], mixed)
-    ]
-    return pd.Series(groups, index=table.index, name="group")
+    ids = [str(cid) for cid in table["comment_id"]]
+    todo: list[tuple[str, object, bool]] = []
+    queued: set[str] = set()
+    for cid, text, flag in zip(ids, table["text"], mixed):
+        if cid not in cache and cid not in queued:
+            queued.add(cid)
+            todo.append((cid, text, bool(flag)))
+
+    def save(item: tuple[str, object, bool], group: str) -> None:
+        _save(results_path, item[0], group, item[2], name)
+        cache[item[0]] = group
+
+    if workers == 1 or len(todo) < 2:
+        for item in todo:
+            save(item, _answer(item[1], name))
+    else:
+        ask: Callable[[tuple[str, object, bool]], str] = lambda item: _answer(item[1], name)
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fanvoice-ask")
+        try:
+            for item, group in zip(todo, pool.map(ask, todo)):
+                save(item, group)
+        finally:
+            # On an error, calls not started yet are dropped; the ones running finish and are not saved.
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    return pd.Series([cache[cid] for cid in ids], index=table.index, name="group")

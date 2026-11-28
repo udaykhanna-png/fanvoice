@@ -6,6 +6,8 @@ Routes (JSON in, JSON out, every body checked by a Pydantic model):
     GET  /results       the counted tables from counts.py
     GET  /report        the written report, numbers checked by report.py
     GET  /score         every model compared with the hand labels (score.py), or "not available"
+    GET  /status        can sorting start? Is the AI model there? (ai.py checks; no prompt is sent)
+    GET  /              the web page itself (the files in frontend/), so one address does everything
 
 What this file never does:
     * talk to the AI itself. Sorting goes through sorter.py, the report through report.py.
@@ -14,20 +16,23 @@ What this file never does:
       so anything else is dropped, and error messages never hold comment text.
     * take a file path from a request. The comments file is a setting.
     * read the synthetic generator's answer key. It never opens the hand labels itself either:
-      /score passes the file named in the FANVOICE_LABELS_FILE setting to score.py, which refuses
-      the answer key. Without that setting /score says "not available" and scores nothing.
+      /score (and the "labelled" pick of /sort) pass the file named in the FANVOICE_LABELS_FILE
+      setting to score.py, which refuses the answer key. Without that setting /score says
+      "not available" and scores nothing.
+    * serve anything but the files in frontend/ (the data folder is never served).
     * listen on any address except 127.0.0.1.
 
 Settings come from the environment or the project's .env file (all optional):
     FANVOICE_DATA_FILE          comments file inside data/            default sample_synth.csv
     FANVOICE_DATA_IS_SYNTHETIC  true or false                          default true
     FANVOICE_LABELS_FILE        hand labels file inside data/ (for /score)  default none
+    FANVOICE_SORT_WORKERS       comments sent to the model at once       default 1 (see RULES.md before raising it)
     FANVOICE_FRONTEND_ORIGINS   comma list of local frontend origins   default 127.0.0.1:8080, localhost:8080
     FANVOICE_PORT               port for `python -m backend.main`      default 8000
     FANVOICE_MODEL              the Gemma model (read by ai.py)
 
-Run (one worker only, because the sort job lives in memory):
-    .venv/bin/python -m backend.main
+Run (one worker only, because the sort job lives in memory), then open http://127.0.0.1:8000:
+    .venv/bin/python -m backend.main          add --open to open the browser for you
 """
 
 import argparse
@@ -38,6 +43,7 @@ import re
 import sys
 import threading
 import time
+import webbrowser
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,7 +54,7 @@ from dotenv import load_dotenv
 from fastapi import Body, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -65,6 +71,11 @@ ALLOWED_HOSTS: list[str] = ["127.0.0.1", "localhost"]
 DEFAULT_PORT: int = 8000
 DEFAULT_ORIGINS: tuple[str, ...] = ("http://127.0.0.1:8080", "http://localhost:8080")
 ORIGIN_PATTERN = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d{1,5})?$")
+
+FRONTEND_DIR: Path = Path(__file__).resolve().parent.parent / "frontend"
+SAMPLE_SEED: int = 42          # the random pick of /sort is the same every time
+OPEN_BROWSER_AFTER_SECONDS: float = 1.5
+FRONTEND_SUFFIXES: frozenset[str] = frozenset({".html", ".js", ".css", ".md"})
 
 DEFAULT_COMMENTS_FILE: str = "sample_synth.csv"
 RESULTS_FILE: str = "results.csv"
@@ -102,6 +113,7 @@ _FALSE_WORDS = frozenset({"false", "0", "no"})
 _PLAIN_NUMBER = re.compile(r"^\d[\d.,]*\s?(%|percent)?$", re.IGNORECASE)
 
 SortState = Literal["idle", "running", "done", "failed"]
+SortPick = Literal["first", "random", "labelled"]
 
 
 # --- Settings ------------------------------------------------------------------------------------
@@ -118,6 +130,8 @@ class Settings(BaseModel):
     comments_file: str = DEFAULT_COMMENTS_FILE
     labels_file: str | None = None
     synthetic: bool = True
+    sort_workers: int = Field(default=1, ge=1, le=sorter.MAX_WORKERS)
+    frontend_dir: Path = FRONTEND_DIR
     frontend_origins: tuple[str, ...] = DEFAULT_ORIGINS
     port: int = Field(default=DEFAULT_PORT, ge=1024, le=65535)
 
@@ -190,6 +204,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         values["synthetic"] = _parse_bool("FANVOICE_DATA_IS_SYNTHETIC", env["FANVOICE_DATA_IS_SYNTHETIC"])
     if env.get("FANVOICE_FRONTEND_ORIGINS", "").strip():
         values["frontend_origins"] = tuple(env["FANVOICE_FRONTEND_ORIGINS"].split(","))
+    if env.get("FANVOICE_SORT_WORKERS", "").strip():
+        try:
+            values["sort_workers"] = int(env["FANVOICE_SORT_WORKERS"])
+        except ValueError:
+            raise SettingsError(
+                f"FANVOICE_SORT_WORKERS must be a whole number. Got {env['FANVOICE_SORT_WORKERS']!r}."
+            ) from None
     if env.get("FANVOICE_PORT", "").strip():
         try:
             values["port"] = int(env["FANVOICE_PORT"])
@@ -213,7 +234,12 @@ class SortRequest(BaseModel):
 
     model: str | None = Field(default=None, description="Gemma model that sorts. Default: the FANVOICE_MODEL setting.")
     limit: int | None = Field(default=None, ge=1, le=MAX_COMMENTS_PER_SORT,
-                              description="Sort only the first N comments of the file.")
+                              description="How many comments to sort (the first N, or N picked at random).")
+    pick: SortPick = Field(
+        default="first",
+        description="Which comments: the first ones in the file, a fixed random sample (needs a limit), "
+                    "or only the hand-labelled ones (needs FANVOICE_LABELS_FILE).",
+    )
 
     @field_validator("model")
     @classmethod
@@ -307,6 +333,7 @@ class SortStatus(DataLabel):
     state: SortState
     job_id: str | None = None
     model: str | None = None
+    pick: SortPick | None = None
     processed: int = 0
     total: int = 0
     error_code: str | None = None
@@ -387,6 +414,24 @@ class ScoreResponse(DataLabel):
     warnings: list[str] | None = None
 
 
+class ModelStatus(BaseModel):
+    name: str
+    installed: bool
+
+
+class StatusResponse(DataLabel):
+    """Whether sorting can work right now, in one plain sentence. No comment text."""
+    can_sort: bool
+    model_server_running: bool
+    default_model: str | None = None
+    models: list[ModelStatus]
+    comments_file: str
+    comments_file_found: bool
+    labels_file_set: bool
+    sort_workers: int
+    message: str
+
+
 class ErrorBody(BaseModel):
     code: str
     message: str
@@ -438,6 +483,7 @@ class SortJob:
     job_id: str
     model: str
     total: int
+    pick: SortPick = "first"
     processed: int = 0
     state: SortState = "running"
     error_code: str | None = None
@@ -469,7 +515,7 @@ def _sort_status(hub: Hub) -> SortStatus:
     if job is None:
         return SortStatus(state="idle", **label)
     return SortStatus(
-        state=job.state, job_id=job.job_id, model=job.model, processed=job.processed,
+        state=job.state, job_id=job.job_id, model=job.model, pick=job.pick, processed=job.processed,
         total=job.total, error_code=job.error_code, error_message=job.error_message, **label,
     )
 
@@ -562,10 +608,12 @@ def _run_job(hub: Hub, job: SortJob, comments: pd.DataFrame) -> None:
     """Sort in chunks, so progress can be shown and a failure keeps what was saved."""
     settings = hub.settings
     try:
-        for start in range(0, len(comments), SORT_CHUNK_SIZE):
-            chunk = comments.iloc[start:start + SORT_CHUNK_SIZE]
-            sorter.sort_comments(chunk, model=job.model, results_path=settings.results_path)
-            job.processed = min(start + SORT_CHUNK_SIZE, job.total)
+        size = SORT_CHUNK_SIZE * settings.sort_workers   # a bigger chunk keeps every worker busy
+        for start in range(0, len(comments), size):
+            chunk = comments.iloc[start:start + size]
+            sorter.sort_comments(chunk, model=job.model, results_path=settings.results_path,
+                                 workers=settings.sort_workers)
+            job.processed = min(start + size, job.total)
         job.state = "done"
     except ai.AIError as err:
         job.error_code = "model_unavailable"
@@ -582,6 +630,77 @@ def _run_job(hub: Hub, job: SortJob, comments: pd.DataFrame) -> None:
         job.state = "failed"
     finally:
         hub.sort_lock.release()
+
+
+def _pick_comments(settings: Settings, comments: pd.DataFrame, body: SortRequest) -> pd.DataFrame:
+    """The comments this sort should cover. Raises ApiError with a plain reason when it cannot."""
+    if body.pick == "random":
+        if body.limit is None:
+            raise ApiError(422, "limit_needed", "A random sample needs a limit: say how many comments to sort.")
+        picked = comments.sample(n=min(body.limit, len(comments)), random_state=SAMPLE_SEED)
+        return picked.sort_index()
+    if body.pick == "labelled":
+        labels_path = settings.labels_path
+        if labels_path is None or not labels_path.is_file():
+            raise ApiError(422, "no_labels",
+                           "There is no hand labels file to pick from. Put the finished hand labels in data/ "
+                           "and set FANVOICE_LABELS_FILE to its name.")
+        try:
+            wanted = set(score.labelled_ids(labels_path, settings.data_dir))
+        except score.ScoreError as err:
+            raise ApiError(422, "score_failed", _safe(err, settings.data_dir)) from None
+        comments = comments[comments["comment_id"].astype(str).isin(wanted)]
+        if comments.empty:
+            raise ApiError(422, "no_comments", "None of the hand-labelled comments are in the comments file.")
+    if body.limit is not None:
+        return comments.head(body.limit)
+    if len(comments) > MAX_COMMENTS_PER_SORT:
+        raise ApiError(422, "too_many_comments",
+                       f"The file has more than {MAX_COMMENTS_PER_SORT} comments. "
+                       "Send a limit to sort only the first N.")
+    return comments
+
+
+def build_status(settings: Settings) -> StatusResponse:
+    """Can sorting work now? The AI model check is ai.py's; this adds the data file."""
+    ready = ai.readiness()
+    data_found = settings.comments_path.is_file()
+    message = ready.message
+    if not data_found:
+        message += f" The comments file {settings.comments_file} was not found in the data folder."
+    return StatusResponse(
+        can_sort=ready.ready and data_found, model_server_running=ready.running,
+        default_model=ready.default_model,
+        models=[ModelStatus(name=name, installed=name in ready.installed) for name in ai.ALLOWED_MODELS],
+        comments_file=settings.comments_file, comments_file_found=data_found,
+        labels_file_set=settings.labels_file is not None, sort_workers=settings.sort_workers,
+        message=message, **_label(settings),
+    )
+
+
+def _serve_frontend(app: FastAPI, folder: Path) -> None:
+    """One GET route for each page file in frontend/ (and `/` for index.html). Nothing else is served.
+
+    Exact routes instead of a catch-all, so a wrong method on an API route still says 405.
+    """
+    root = folder.resolve()
+    if not root.is_dir():
+        return
+
+    def make(path: Path):  # noqa: ANN202
+        def endpoint() -> FileResponse:
+            return FileResponse(path, headers={"Cache-Control": "no-cache"})
+        return endpoint
+
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if (not path.is_file() or path.is_symlink() or path.suffix.lower() not in FRONTEND_SUFFIXES
+                or any(part.startswith(".") for part in relative.parts)):
+            continue
+        url = "/" + relative.as_posix()
+        app.add_api_route(url, make(path), methods=["GET"], include_in_schema=False)
+        if url == "/index.html":
+            app.add_api_route("/", make(path), methods=["GET"], include_in_schema=False)
 
 
 # --- The app -------------------------------------------------------------------------------------
@@ -648,7 +767,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Start sorting in the background. Poll GET /sort/status. One sort at a time."""
         hub = _hub(request)
         origin = request.headers.get("origin")
-        if origin is not None and origin not in settings.frontend_origins:
+        # The page served by this backend asks from its own address, which the host check already
+        # limited to 127.0.0.1 or localhost; the older 8080 page is in frontend_origins.
+        own_origin = f"http://{request.headers.get('host', '')}"
+        if origin is not None and origin not in settings.frontend_origins and origin != own_origin:
             raise ApiError(403, "origin_not_allowed", "Requests are accepted only from the local frontend.")
 
         body = body or SortRequest()
@@ -661,14 +783,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             comments = _load_comments(settings)
             if comments.empty:
                 raise ApiError(422, "no_comments", "The comments file has no usable comments.")
-            if body.limit is not None:
-                comments = comments.head(body.limit)
-            elif len(comments) > MAX_COMMENTS_PER_SORT:
-                raise ApiError(422, "too_many_comments",
-                               f"The file has more than {MAX_COMMENTS_PER_SORT} comments. "
-                               "Send a limit to sort only the first N.")
+            comments = _pick_comments(settings, comments, body)
             comments = comments[["comment_id", "text", "is_mixed_language"]]
-            job = SortJob(job_id=os.urandom(6).hex(), model=model, total=len(comments))
+            job = SortJob(job_id=os.urandom(6).hex(), model=model, total=len(comments), pick=body.pick)
             hub.job = job
             hub.thread = threading.Thread(target=_run_job, args=(hub, job, comments),
                                           daemon=True, name="fanvoice-sort")
@@ -790,6 +907,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             **_label(settings),
         )
 
+    @app.get("/status", response_model=StatusResponse)
+    def get_status() -> StatusResponse:
+        """Is the AI model ready to sort? One plain sentence in `message`."""
+        return build_status(settings)
+
+    _serve_frontend(app, settings.frontend_dir)
+
     return app
 
 
@@ -802,6 +926,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run the API on 127.0.0.1 only, with one worker. There is no option to change the address."""
     parser = argparse.ArgumentParser(prog="python -m backend.main", description="Run the FanVoice API on 127.0.0.1.")
     parser.add_argument("--port", type=int, default=None, help="port (default: FANVOICE_PORT or 8000)")
+    parser.add_argument("--open", action="store_true", help="open the page in your browser once the server is up")
     args = parser.parse_args(argv)
     port = args.port if args.port is not None else app.state.hub.settings.port
     if not 1024 <= port <= 65535:
@@ -809,6 +934,13 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn  # imported here so the tests and imports do not need a server
 
+    url = f"http://{LOCAL_HOST}:{port}"
+    print(f"FanVoice: {build_status(app.state.hub.settings).message}")
+    print(f"FanVoice: the page is at {url}  (press Ctrl+C to stop)")
+    if args.open:
+        timer = threading.Timer(OPEN_BROWSER_AFTER_SECONDS, webbrowser.open, args=(url,))
+        timer.daemon = True
+        timer.start()
     uvicorn.run(app, host=LOCAL_HOST, port=port, workers=1)
     return 0
 
