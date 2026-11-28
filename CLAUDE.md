@@ -169,13 +169,15 @@ Steps 7–9 need the hand-labelled comments. Until the 300 labels exist, test th
 
 ## Setup notes
 
+- Run the page: `.venv/bin/python -m backend.main`, then `.venv/bin/python -m http.server 8080 --bind 127.0.0.1 --directory frontend`,
+  and open `http://127.0.0.1:8080`.
 - XGBoost on macOS needs the OpenMP library: `brew install libomp`, or `import xgboost` fails.
 - `/score` stays "not available" until `FANVOICE_LABELS_FILE` (a file name inside `data/`) is set in `.env`
   to the finished hand labels.
 
 ## Current status
 
-- [x] Build steps 1–12 built and tested (`backend/`, 614 tests). Step 13 (`frontend/`) not started.
+- [x] Build steps 1–13 built and tested (`backend/`, `frontend/`, 639 tests). The page is checked by hand in a browser, not by JS tests.
 - [ ] Hand labels (`data/labels.csv`) do not exist yet: train, predict and score have only run on tiny fake data
 
 - [x] Repo, `.venv` and `requirements.txt` set up

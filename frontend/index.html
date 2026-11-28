@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:8000 http://localhost:8000; base-uri 'none'; form-action 'none'">
+  <title>FanVoice</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="synthetic-banner" class="ribbon" role="status" hidden></div>
+
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>FanVoice</h1>
+        <p class="tagline">What does your audience want you to make next?</p>
+      </div>
+    </div>
+    <div id="backend-status" class="pill" role="status" aria-live="polite">Connecting…</div>
+  </header>
+
+  <section class="controls" aria-label="Controls">
+    <label>Show results from
+      <select id="model-select"></select>
+    </label>
+    <label>Period
+      <select id="period-select">
+        <option value="W">Weekly</option>
+        <option value="M">Monthly</option>
+      </select>
+    </label>
+    <label>Top requests
+      <select id="topn-select">
+        <option value="3">3</option>
+        <option value="5" selected>5</option>
+        <option value="10">10</option>
+      </select>
+    </label>
+    <div class="sorter">
+      <label>Sort with
+        <select id="sorter-select"></select>
+      </label>
+      <button id="sort-button" type="button" class="primary">Sort comments</button>
+    </div>
+    <button id="refresh-button" type="button" class="ghost">Refresh</button>
+  </section>
+  <div id="sort-progress" class="progress" hidden>
+    <div class="bar"><span id="sort-progress-fill"></span></div>
+    <p id="sort-progress-text" aria-live="polite"></p>
+  </div>
+
+  <main>
+    <section id="hero" class="block" aria-labelledby="hero-title">
+      <h2 id="hero-title">Make this next</h2>
+      <div class="state" data-state></div>
+      <div class="hero-grid" data-body></div>
+    </section>
+
+    <section id="groups" class="block" aria-labelledby="groups-title">
+      <h2 id="groups-title">What your audience says</h2>
+      <p class="note">Mixed-language comments (Hinglish and others) are shown as their own ring and column, not hidden.</p>
+      <div class="state" data-state></div>
+      <div class="two" data-body>
+        <figure class="chart-card"><div class="chart-wrap tall"><canvas id="groups-chart" role="img" aria-label="Comments per group, with the mixed-language comments as an inner ring"></canvas></div></figure>
+        <div class="table-wrap"><table id="groups-table"></table></div>
+      </div>
+    </section>
+
+    <section id="complaints" class="block" aria-labelledby="complaints-title">
+      <h2 id="complaints-title">Complaint radar</h2>
+      <div class="state" data-state></div>
+      <div class="two" data-body>
+        <figure class="chart-card"><div class="chart-wrap tall"><canvas id="complaints-chart" role="img" aria-label="Share of each video's comments that are complaints"></canvas></div></figure>
+        <div class="table-wrap"><table id="complaints-table"></table></div>
+      </div>
+    </section>
+
+    <section id="trends" class="block" aria-labelledby="trends-title">
+      <h2 id="trends-title">Over time</h2>
+      <div class="state" data-state></div>
+      <div class="two" data-body>
+        <figure class="chart-card"><figcaption>Comments per group</figcaption><div class="chart-wrap"><canvas id="trend-chart" role="img" aria-label="Comments per group over time"></canvas></div></figure>
+        <figure class="chart-card"><figcaption>Content requests per topic</figcaption><div class="chart-wrap"><canvas id="topic-chart" role="img" aria-label="Content requests per topic over time"></canvas></div></figure>
+      </div>
+      <details class="more"><summary>Show the tables</summary>
+        <div class="table-wrap"><table id="trend-table"></table></div>
+        <div class="table-wrap"><table id="topic-table"></table></div>
+      </details>
+    </section>
+
+    <section id="report" class="block" aria-labelledby="report-title">
+      <h2 id="report-title">Creator brief</h2>
+      <p class="note">Written by the local AI from the counted numbers only. Every number is checked against the tables, but a person should still read it.</p>
+      <div class="actions"><button id="report-button" type="button" class="primary">Write the brief</button></div>
+      <div class="state" data-state></div>
+      <article class="brief" data-body></article>
+    </section>
+
+    <section id="scores" class="block" aria-labelledby="scores-title">
+      <h2 id="scores-title">How good is the sorting?</h2>
+      <div class="state" data-state></div>
+      <div data-body></div>
+    </section>
+
+    <section id="coverage" class="block" aria-labelledby="coverage-title">
+      <h2 id="coverage-title">What was counted</h2>
+      <div class="state" data-state></div>
+      <div class="table-wrap" data-body><table id="coverage-table"></table></div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p>FanVoice runs on your computer. Nothing here is sent to an outside service.</p>
+  </footer>
+
+  <script src="vendor/chart.umd.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

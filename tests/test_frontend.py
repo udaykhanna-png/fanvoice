@@ -1,0 +1,200 @@
+"""Static checks for frontend/ (index.html, app.js, style.css and the vendored Chart.js).
+
+These tests read files only: no browser, no server, no network. They check the rules in RULES.md
+that can be checked from the source. How the page behaves (charts, the sort progress, the error
+message when the backend is off) was checked by hand in a real browser, because there is no
+JavaScript test runner on this project.
+"""
+
+import hashlib
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent / "frontend"
+HTML = (ROOT / "index.html").read_text(encoding="utf-8")
+JS = (ROOT / "app.js").read_text(encoding="utf-8")
+CSS = (ROOT / "style.css").read_text(encoding="utf-8")
+VENDOR = ROOT / "vendor"
+CHART = VENDOR / "chart.umd.min.js"
+CHART_SHA256 = "3f288f4f26882c26b58931fb586a9b4f30370b5de38d69dc005b0bd05b08e113"
+
+SECTIONS = ["hero", "groups", "complaints", "trends", "report", "scores", "coverage"]
+CONTROLS = ["model-select", "period-select", "topn-select", "sorter-select", "sort-button",
+            "refresh-button", "report-button", "backend-status", "synthetic-banner"]
+ROUTES = {"/sort", "/sort/status", "/results", "/report", "/score"}
+
+
+class Page(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ids: list[str] = []
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        self.tags.append((tag, values))
+        if "id" in values and values["id"]:
+            self.ids.append(values["id"])
+
+
+PAGE = Page()
+PAGE.feed(HTML)
+
+
+# --- The files ------------------------------------------------------------------------------
+
+
+def test_the_three_files_and_the_vendored_chart_library_exist() -> None:
+    for name in ("index.html", "app.js", "style.css", "vendor/chart.umd.min.js", "vendor/LICENSE-chartjs.md",
+                 "vendor/VERSION.md"):
+        assert (ROOT / name).is_file(), name
+
+
+def test_the_chart_library_is_the_pinned_copy() -> None:
+    data = CHART.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == CHART_SHA256
+    assert b"Chart.js v4.6.2" in data[:200]
+    assert "MIT" in (VENDOR / "LICENSE-chartjs.md").read_text()
+    assert CHART_SHA256 in (VENDOR / "VERSION.md").read_text()
+
+
+# --- The page has everything it should ---------------------------------------------------------
+
+
+def test_every_section_and_control_is_in_the_page() -> None:
+    for name in [*SECTIONS, *CONTROLS]:
+        assert name in PAGE.ids, name
+    assert len(PAGE.ids) == len(set(PAGE.ids)), "duplicate ids"
+
+
+def test_every_section_has_a_heading_a_state_slot_and_most_have_a_body() -> None:
+    for name in SECTIONS:
+        block = re.search(rf'<section id="{name}".*?</section>', HTML, re.S)
+        assert block, name
+        assert "<h2" in block.group(0) and "data-state" in block.group(0)
+
+
+def test_charts_have_labels_and_a_table_next_to_them() -> None:
+    canvases = [attrs for tag, attrs in PAGE.tags if tag == "canvas"]
+    assert len(canvases) >= 4
+    for attrs in canvases:
+        assert attrs.get("role") == "img" and attrs.get("aria-label")
+    assert HTML.count("<table") >= 4
+
+
+def test_the_synthetic_banner_slot_is_the_first_thing_in_the_page() -> None:
+    body = HTML[HTML.index("<body>") + len("<body>"):].lstrip()
+    assert body.startswith('<div id="synthetic-banner"')
+    assert "hidden" in re.search(r'<div id="synthetic-banner"[^>]*>', HTML).group(0)
+
+
+def test_the_page_is_readable_on_a_phone_and_in_one_language() -> None:
+    assert '<html lang="en">' in HTML
+    assert 'name="viewport"' in HTML and "width=device-width" in HTML
+    assert "@media (max-width" in CSS
+
+
+def test_motion_is_switched_off_for_people_who_prefer_less() -> None:
+    assert "prefers-reduced-motion" in CSS and "prefers-reduced-motion" in JS
+
+
+# --- Offline, safe, no secrets -------------------------------------------------------------------
+
+
+def test_the_page_loads_only_local_scripts_and_styles() -> None:
+    sources = [attrs["src"] for tag, attrs in PAGE.tags if tag == "script" and attrs.get("src")]
+    sheets = [attrs["href"] for tag, attrs in PAGE.tags if tag == "link"]
+    assert sources == ["vendor/chart.umd.min.js", "app.js"]
+    assert sheets == ["style.css"]
+    for tag, attrs in PAGE.tags:
+        if tag == "script":
+            assert "src" in attrs, "no inline scripts"
+        for key in ("src", "href"):
+            value = attrs.get(key)
+            if value and tag != "a":
+                assert not re.match(r"(?i)(https?:)?//", value), value
+
+
+def test_no_inline_scripts_styles_or_event_handlers_in_the_html() -> None:
+    assert "<style" not in HTML
+    for tag, attrs in PAGE.tags:
+        assert "style" not in attrs, tag
+        assert not any(name.startswith("on") for name in attrs), tag
+
+
+def test_a_content_security_policy_allows_only_the_page_and_the_local_api() -> None:
+    policy = re.search(r'http-equiv="Content-Security-Policy" content="([^"]+)"', HTML).group(1)
+    assert "default-src 'none'" in policy and "script-src 'self'" in policy
+    assert "unsafe-inline" not in policy and "unsafe-eval" not in policy
+    connect = re.search(r"connect-src ([^;]+)", policy).group(1).split()
+    assert sorted(connect) == ["http://127.0.0.1:8000", "http://localhost:8000"]
+
+
+def test_the_css_loads_nothing_from_outside() -> None:
+    assert "@import" not in CSS and "url(" not in CSS
+    assert not re.search(r"https?://", CSS)
+
+
+def test_the_script_talks_only_to_the_local_backend() -> None:
+    code = re.sub(r"/\*.*?\*/", "", JS, flags=re.S)
+    assert "https://" not in code
+    assert code.count("http://") == 1 and 'const API_BASE = "http://" + API_HOST + ":8000";' in code
+    assert 'API_HOST = location.hostname === "localhost" ? "localhost" : "127.0.0.1"' in JS
+    assert '":8000"' in JS
+
+
+def test_only_the_five_backend_routes_are_called() -> None:
+    called = set(re.findall(r'api\(\s*"(/[a-z/]+)', JS))
+    assert called == ROUTES
+
+
+def test_api_text_never_goes_in_as_html_and_nothing_is_evaluated() -> None:
+    for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
+                   "setTimeout(\"", "setInterval(\"", "srcdoc", "javascript:"):
+        assert banned not in JS, banned
+    assert "setAttribute(\"style\"" not in JS  # blocked by the CSP; use element.style instead
+
+
+def test_no_keys_tokens_or_secrets() -> None:
+    for text in (HTML, JS, CSS):
+        assert not re.search(r"(?i)(api[_-]?key|secret|token|password|bearer|authorization)", text)
+        assert not re.search(r"sk-[A-Za-z0-9]{10,}", text)
+
+
+def test_the_page_never_calls_an_ai_or_stores_comment_text() -> None:
+    lowered = JS.lower()
+    for banned in ("ollama", "openai", "anthropic", "generate(", "localstorage", "sessionstorage", "indexeddb"):
+        assert banned not in lowered, banned
+
+
+def test_the_script_does_not_count_rank_score_or_sort_results() -> None:
+    # Sorting, ranking and counting belong to the backend (RULES.md). The page shows rows in the order it gets them.
+    for banned in (".sort(", ".toSorted(", ".reduce(", "groupBy"):
+        assert banned not in JS, banned
+
+
+def test_no_group_or_comment_text_is_typed_in_the_script() -> None:
+    # Group names come from the backend; colours go by position in its fixed order.
+    for name in ("praise", "complaint", "spam", "suggestion", "content request"):
+        assert f'"{name}"' not in JS and f"'{name}'" not in JS, name
+
+
+# --- Wording ---------------------------------------------------------------------------------------
+
+
+def test_the_page_says_what_to_do_when_the_backend_is_off() -> None:
+    assert "The backend is not running." in JS
+    assert ".venv/bin/python -m backend.main" in JS
+    assert "Backend not running" in JS
+
+
+def test_the_page_never_shows_a_perfect_score_it_did_not_get() -> None:
+    assert '"100.0"' in JS and "Math.floor" in JS  # the same rule score.py uses
+
+
+@pytest.mark.parametrize("word", ["successfully", "simply", "leverage", "seamless"])
+def test_no_filler_words_in_the_page(word: str) -> None:
+    assert word not in HTML.lower() and word not in JS.lower()

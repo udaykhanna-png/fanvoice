@@ -1,0 +1,789 @@
+/* FanVoice page. It only shows what the backend returns.
+ *
+ * What this file never does: count, rank, score or sort results (the backend does all of that), call
+ * any AI, hold a key, or put API text into the page as HTML. All text goes in through textContent.
+ * The only arithmetic is for display: number formatting, bar widths, colour strength, count-up.
+ *
+ * Routes used: POST /sort, GET /sort/status, GET /results, GET /report, GET /score.
+ */
+"use strict";
+
+(function () {
+  const API_HOST = location.hostname === "localhost" ? "localhost" : "127.0.0.1";
+  const API_BASE = "http://" + API_HOST + ":8000";
+  const START_COMMAND = ".venv/bin/python -m backend.main";
+
+  const RESULT_MODELS = ["gemma4:e4b", "gemma4:e2b", "logreg", "xgboost"];
+  const SORT_MODELS = ["gemma4:e4b", "gemma4:e2b"];
+  const MODEL_KIND = { gemma: "Gemma, local model", ml: "Classical ML, out-of-fold", baseline: "Baseline, not a model" };
+
+  // One colour per group, by its position in the backend's fixed group order.
+  const GROUP_COLORS = ["#a8d5ba", "#8fb8d9", "#dcc88e", "#d98a8a", "#b5a2d6", "#8a949a", "#c99a73"];
+  const TOPIC_COLORS = ["#a8d5ba", "#8fb8d9", "#dcc88e", "#b5a2d6", "#c99a73", "#d98a8a", "#8a949a", "#7fc4bd"];
+  const MUTED = "#9fada5";
+  const LINE = "#394046";
+  const TEXT = "#ecefe9";
+  const DANGER = "#d98a8a";
+  const ACCENT = "#a8d5ba";
+
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const charts = {};
+  let groupOrder = [];
+  let sortTimer = null;
+  let retryTimer = null;
+  let busyRefresh = false;
+
+  // ---------- small helpers ----------
+
+  function $(selector, root) {
+    return (root || document).querySelector(selector);
+  }
+
+  function el(tag, props, ...kids) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else node.setAttribute(key, value);
+    }
+    for (const kid of kids) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      node.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+    }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function fmtInt(value) {
+    return Number(value).toLocaleString("en-US");
+  }
+
+  // A percentage that is already a percentage (5.1 means 5.1%). Never shows 100.0% unless it is 100.
+  function fmtPercent(value) {
+    if (value === null || value === undefined) return "undefined";
+    let shown = Number(value).toFixed(1);
+    if (shown === "100.0" && Number(value) < 100) shown = (Math.floor(Number(value) * 10) / 10).toFixed(1);
+    return shown + "%";
+  }
+
+  // A share from 0 to 1 shown as a percentage.
+  function fmtShare(value) {
+    if (value === null || value === undefined) return "undefined";
+    return fmtPercent(Number(value) * 100);
+  }
+
+  function fmtNumber(value) {
+    return value === null || value === undefined ? "undefined" : Number(value).toFixed(3);
+  }
+
+  function pretty(text) {
+    return String(text).replace(/_/g, " ");
+  }
+
+  function shorten(text, max) {
+    const value = String(text);
+    return value.length > max ? value.slice(0, max - 1) + "…" : value;
+  }
+
+  function countUp(node, target) {
+    const end = Number(target);
+    if (reduceMotion || !Number.isFinite(end)) {
+      node.textContent = fmtInt(end);
+      return;
+    }
+    const start = performance.now();
+    const length = 700;
+    function step(now) {
+      const progress = Math.min(1, (now - start) / length);
+      node.textContent = fmtInt(Math.round(end * (1 - Math.pow(1 - progress, 3))));
+      if (progress < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+
+  function groupColor(name) {
+    const index = groupOrder.indexOf(name);
+    return GROUP_COLORS[(index < 0 ? GROUP_COLORS.length - 1 : index) % GROUP_COLORS.length];
+  }
+
+  function dot(color) {
+    const node = el("span", { class: "dot", "aria-hidden": "true" });
+    node.style.background = color;
+    return node;
+  }
+
+  function makeTable(table, columns, rows, caption) {
+    clear(table);
+    if (caption) table.append(el("caption", { text: caption }));
+    const head = el("tr");
+    for (const column of columns) head.append(el("th", { scope: "col", text: column.label }));
+    table.append(el("thead", {}, head));
+    const body = el("tbody");
+    for (const row of rows) {
+      const tr = el("tr", { class: row._class });
+      for (const column of columns) {
+        const cell = el("td", { class: column.wrap ? "wrap" : null });
+        const value = column.render ? column.render(row) : row[column.key];
+        if (value instanceof Node) cell.append(value);
+        else cell.textContent = value === null || value === undefined ? "" : String(value);
+        tr.append(cell);
+      }
+      body.append(tr);
+    }
+    table.append(body);
+  }
+
+  // ---------- talking to the backend ----------
+
+  class ApiProblem extends Error {
+    constructor(code, message, status) {
+      super(message);
+      this.code = code;
+      this.status = status || 0;
+    }
+  }
+
+  async function api(path, options) {
+    let response;
+    try {
+      response = await fetch(API_BASE + path, options);
+    } catch (problem) {
+      throw new ApiProblem("offline", "The backend is not running.");
+    }
+    let body = null;
+    try {
+      body = await response.json();
+    } catch (problem) {
+      body = null;
+    }
+    if (!response.ok) {
+      const error = body && body.error ? body.error : {};
+      throw new ApiProblem(error.code || "http_" + response.status, error.message || "The backend returned an error.", response.status);
+    }
+    return body;
+  }
+
+  // ---------- section states ----------
+
+  function section(id) {
+    const root = document.getElementById(id);
+    return { root, state: $("[data-state]", root), body: $("[data-body]", root) };
+  }
+
+  function showState(id, kind, message, retry) {
+    const parts = section(id);
+    parts.state.className = "state " + kind;
+    clear(parts.state);
+    parts.state.append(document.createTextNode(message));
+    if (kind === "error" && message.indexOf("not running") >= 0) {
+      parts.state.append(el("span", { class: "cmd" }, "Start it in a terminal with: ", el("code", { text: START_COMMAND })));
+    }
+    if (retry) {
+      const button = el("button", { type: "button", class: "ghost", text: "Try again" });
+      button.addEventListener("click", retry);
+      parts.state.append(button);
+    }
+    if (parts.body) parts.body.hidden = true;
+  }
+
+  function showBody(id) {
+    const parts = section(id);
+    parts.state.className = "state";
+    clear(parts.state);
+    if (parts.body) parts.body.hidden = false;
+    return parts;
+  }
+
+  function showProblem(id, problem, retry) {
+    if (problem.code === "no_results" || problem.code === "no_data_file") {
+      showState(id, "", problem.message + " Click “Sort comments” to create them.");
+    } else {
+      showState(id, "error", problem.message, retry);
+    }
+  }
+
+  const RESULT_SECTIONS = ["hero", "groups", "complaints", "trends", "coverage"];
+
+  function allResultStates(kind, message) {
+    for (const id of RESULT_SECTIONS) showState(id, kind, message);
+  }
+
+  function applyLabel(body) {
+    const banner = document.getElementById("synthetic-banner");
+    if (body && body.synthetic) {
+      banner.textContent = body.banner || "Synthetic data: not real-world results.";
+      banner.hidden = false;
+    } else if (body && body.synthetic === false) {
+      banner.hidden = true;
+    }
+  }
+
+  function setBackend(ok, text) {
+    const pill = document.getElementById("backend-status");
+    pill.textContent = text;
+    pill.className = "pill " + (ok ? "ok" : "bad");
+  }
+
+  // ---------- charts ----------
+
+  function chartDefaults() {
+    if (typeof Chart === "undefined") return false;
+    Chart.defaults.color = MUTED;
+    Chart.defaults.borderColor = LINE;
+    Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+    Chart.defaults.animation = reduceMotion ? false : { duration: 700 };
+    Chart.defaults.maintainAspectRatio = false;
+    return true;
+  }
+
+  function drawChart(id, config) {
+    if (charts[id]) charts[id].destroy();
+    const canvas = document.getElementById(id);
+    if (!chartDefaults() || !canvas) return;
+    charts[id] = new Chart(canvas, config);
+  }
+
+  const centerText = {
+    id: "centerText",
+    afterDraw(chart, args, options) {
+      if (!options || !options.text) return;
+      const area = chart.chartArea;
+      const ctx = chart.ctx;
+      const x = (area.left + area.right) / 2;
+      const y = (area.top + area.bottom) / 2;
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = TEXT;
+      ctx.font = "600 26px ui-serif, Georgia, serif";
+      ctx.fillText(options.text, x, y - 8);
+      ctx.fillStyle = MUTED;
+      ctx.font = "12px " + Chart.defaults.font.family;
+      ctx.fillText(options.caption, x, y + 14);
+      ctx.restore();
+    },
+  };
+
+  const axisStyle = { grid: { color: LINE }, ticks: { color: MUTED } };
+
+  // ---------- rendering the results ----------
+
+  function renderHero(data) {
+    const rows = data.top_requests || [];
+    if (!rows.length) {
+      showState("hero", "", "No content requests were found yet. When fans ask for a topic, the most wanted one shows up here.");
+      return;
+    }
+    const parts = showBody("hero");
+    clear(parts.body);
+    const first = rows[0];
+    const figures = el("div", { class: "figures" });
+    const numbers = [
+      [first.comments, "fans asked for it"],
+      [first.likes, "likes on those requests"],
+    ];
+    if (first.mixed) numbers.push([first.mixed, "in mixed language"]);
+    for (const [value, label] of numbers) {
+      const big = el("b", { text: "0" });
+      figures.append(el("div", { class: "figure" }, big, el("span", { text: label })));
+      countUp(big, value);
+    }
+    parts.body.append(
+      el("div", { class: "hero-card" },
+        el("div", { class: "rank", text: "No. " + first.rank + " request" }),
+        el("div", { class: "topic", text: pretty(first.topic) }),
+        figures),
+    );
+    const runners = el("div", { class: "runners" });
+    for (const row of rows.slice(1)) {
+      runners.append(
+        el("div", { class: "runner" },
+          el("span", { class: "badge", text: row.rank }),
+          el("div", {},
+            el("div", { class: "name" }, pretty(row.topic), row.mixed ? el("span", { class: "tag", text: row.mixed + " mixed" }) : null),
+            el("div", { class: "meta", text: fmtInt(row.comments) + " requests · " + fmtInt(row.likes) + " likes" }))),
+      );
+    }
+    parts.body.append(runners);
+  }
+
+  function renderGroups(data) {
+    const rows = data.group_counts || [];
+    groupOrder = rows.map((row) => row.group);
+    if (!rows.length) {
+      showState("groups", "", "No sorted comments yet.");
+      return;
+    }
+    showBody("groups");
+    const counted = (data.coverage || []).find((row) => row.item === "counted");
+    drawChart("groups-chart", {
+      type: "doughnut",
+      plugins: [centerText],
+      data: {
+        labels: rows.map((row) => row.group),
+        datasets: [
+          { label: "All comments", data: rows.map((row) => row.count), backgroundColor: rows.map((row) => groupColor(row.group)), borderColor: "#262b2f", borderWidth: 2 },
+          { label: "Mixed-language", data: rows.map((row) => row.mixed), backgroundColor: rows.map((row) => groupColor(row.group) + "99"), borderColor: "#262b2f", borderWidth: 2 },
+        ],
+      },
+      options: {
+        cutout: "52%",
+        plugins: {
+          legend: { position: "bottom", labels: { color: MUTED, boxWidth: 12, padding: 12 } },
+          centerText: counted ? { text: fmtInt(counted.count), caption: "comments counted" } : null,
+        },
+      },
+    });
+    makeTable(
+      document.getElementById("groups-table"),
+      [
+        { label: "Group", render: (row) => el("span", {}, dot(groupColor(row.group)), row.group) },
+        { label: "Comments", render: (row) => fmtInt(row.count) },
+        { label: "Mixed language", render: (row) => fmtInt(row.mixed) },
+        { label: "Other", render: (row) => fmtInt(row.not_mixed) },
+        { label: "Share", render: (row) => fmtPercent(row.share_pct) },
+      ],
+      rows,
+      "Outer ring: all comments. Inner ring: mixed-language comments.",
+    );
+  }
+
+  function renderComplaints(data) {
+    const rows = data.complaints_per_video || [];
+    if (!rows.length) {
+      showState("complaints", "", "No videos to show yet.");
+      return;
+    }
+    showBody("complaints");
+    const worst = new Set((data.most_complained || []).map((row) => row.video_id));
+    drawChart("complaints-chart", {
+      type: "bar",
+      data: {
+        labels: rows.map((row) => shorten(row.video_title || row.video_id, 26)),
+        datasets: [{
+          label: "Complaints, % of the video's comments",
+          data: rows.map((row) => row.complaint_pct),
+          backgroundColor: rows.map((row) => (worst.has(row.video_id) ? DANGER : "#5d6b64")),
+          borderRadius: 6,
+        }],
+      },
+      options: {
+        indexAxis: "y",
+        plugins: { legend: { display: false }, tooltip: { callbacks: { label: (item) => fmtPercent(item.parsed.x) + " complaints" } } },
+        scales: { x: { ...axisStyle, ticks: { color: MUTED, callback: (value) => value + "%" } }, y: { grid: { display: false }, ticks: { color: MUTED } } },
+      },
+    });
+    makeTable(
+      document.getElementById("complaints-table"),
+      [
+        { label: "Video", wrap: true, render: (row) => row.video_title || row.video_id },
+        { label: "Comments", render: (row) => fmtInt(row.comments) },
+        { label: "Complaints", render: (row) => fmtInt(row.complaints) },
+        { label: "Share", render: (row) => fmtPercent(row.complaint_pct) },
+      ],
+      rows.map((row) => ({ ...row, _class: worst.has(row.video_id) ? "worst" : null })),
+      "The most complained-about videos are in red.",
+    );
+  }
+
+  function lineDatasets(rows, colorFor, skip) {
+    const keys = Object.keys(rows[0] || {}).filter((key) => key !== "period_start" && !skip.includes(key));
+    return keys.map((key, index) => ({
+      label: key,
+      data: rows.map((row) => row[key]),
+      borderColor: colorFor(key, index),
+      backgroundColor: colorFor(key, index) + "22",
+      tension: 0.3,
+      pointRadius: rows.length > 24 ? 0 : 3,
+      borderWidth: 2,
+    }));
+  }
+
+  function lineOptions() {
+    return {
+      interaction: { mode: "index", intersect: false },
+      plugins: { legend: { position: "bottom", labels: { color: MUTED, boxWidth: 12, padding: 10 } } },
+      scales: { x: { ...axisStyle, grid: { display: false } }, y: { ...axisStyle, beginAtZero: true } },
+    };
+  }
+
+  function plainTable(id, rows) {
+    const keys = Object.keys(rows[0] || {});
+    makeTable(
+      document.getElementById(id),
+      keys.map((key) => ({ label: pretty(key), render: (row) => (typeof row[key] === "number" ? fmtInt(row[key]) : row[key]) })),
+      rows,
+    );
+  }
+
+  function renderTrends(data) {
+    const trend = data.trend || [];
+    const topics = data.topic_trend || [];
+    if (!trend.length && !topics.length) {
+      showState("trends", "", "No dated comments yet, so there is no trend to draw.");
+      return;
+    }
+    showBody("trends");
+    if (trend.length) {
+      drawChart("trend-chart", {
+        type: "line",
+        data: { labels: trend.map((row) => row.period_start), datasets: lineDatasets(trend, (key) => groupColor(key), ["total"]) },
+        options: lineOptions(),
+      });
+      plainTable("trend-table", trend);
+    }
+    if (topics.length) {
+      drawChart("topic-chart", {
+        type: "line",
+        data: { labels: topics.map((row) => row.period_start), datasets: lineDatasets(topics, (key, index) => TOPIC_COLORS[index % TOPIC_COLORS.length], []) },
+        options: lineOptions(),
+      });
+      plainTable("topic-table", topics);
+    }
+  }
+
+  function renderCoverage(data) {
+    showBody("coverage");
+    makeTable(
+      document.getElementById("coverage-table"),
+      [
+        { label: "Item", render: (row) => pretty(row.item) },
+        { label: "Comments", render: (row) => fmtInt(row.count) },
+      ],
+      data.coverage || [],
+    );
+  }
+
+  async function loadResults() {
+    const query = new URLSearchParams({
+      model: $("#model-select").value,
+      period: $("#period-select").value,
+      top_n: $("#topn-select").value,
+    });
+    allResultStates("loading", "Loading…");
+    try {
+      const data = await api("/results?" + query.toString());
+      applyLabel(data);
+      renderHero(data);
+      renderGroups(data);
+      renderComplaints(data);
+      renderTrends(data);
+      renderCoverage(data);
+    } catch (problem) {
+      if (problem.code === "offline") throw problem;
+      for (const id of RESULT_SECTIONS) showProblem(id, problem, loadResults);
+    }
+  }
+
+  // ---------- the creator brief ----------
+
+  function renderReport(data) {
+    const parts = showBody("report");
+    clear(parts.body);
+    const paper = el("div", { class: "paper" });
+    let list = null;
+    for (const raw of String(data.text).split("\n")) {
+      const line = raw.trim();
+      if (!line) {
+        list = null;
+        continue;
+      }
+      if (line.startsWith("- ")) {
+        if (!list) {
+          list = el("ul");
+          paper.append(list);
+        }
+        list.append(el("li", { text: line.slice(2) }));
+      } else {
+        list = null;
+        paper.append(el("h3", { text: line }));
+      }
+    }
+    paper.append(el("p", { class: "check", text: data.check_note }));
+    paper.append(el("p", { class: "check", text: "Sorted by " + data.model + ", written by " + data.writer_model + (data.cached ? " (saved copy)." : ".") }));
+    if ((data.sources || []).length) {
+      const table = el("table");
+      makeTable(
+        table,
+        [
+          { label: "Number", render: (row) => row.number },
+          { label: "Table", render: (row) => pretty(row.table) },
+          { label: "Where", wrap: true, render: (row) => row.where },
+        ],
+        data.sources,
+      );
+      paper.append(el("details", { class: "more" }, el("summary", { text: "Where each number came from (" + data.sources.length + ")" }), el("div", { class: "table-wrap" }, table)));
+    }
+    parts.body.append(paper);
+  }
+
+  async function writeReport() {
+    const button = document.getElementById("report-button");
+    button.setAttribute("aria-busy", "true");
+    showState("report", "loading", "Writing the brief. The local model can take a minute or two.");
+    const query = new URLSearchParams({
+      model: $("#model-select").value,
+      period: $("#period-select").value,
+      top_n: $("#topn-select").value,
+      writer_model: $("#sorter-select").value,
+    });
+    try {
+      const data = await api("/report?" + query.toString());
+      applyLabel(data);
+      renderReport(data);
+    } catch (problem) {
+      showProblem("report", problem, writeReport);
+    } finally {
+      button.removeAttribute("aria-busy");
+    }
+  }
+
+  // ---------- the scoreboard ----------
+
+  function undefinedOr(value, format) {
+    return value === null || value === undefined ? el("span", { class: "na", text: "undefined" }) : format(value);
+  }
+
+  function heatTable(model, groups, matrix) {
+    let biggest = 0;
+    for (const row of matrix) for (const value of row) biggest = Math.max(biggest, value);
+    const table = el("table", { class: "heat" });
+    const head = el("tr", {}, el("th", { text: "true ↓ / predicted →" }));
+    for (const group of groups) head.append(el("th", { scope: "col", text: group }));
+    table.append(el("thead", {}, head));
+    const body = el("tbody");
+    matrix.forEach((row, rowIndex) => {
+      const tr = el("tr", {}, el("th", { scope: "row", text: groups[rowIndex] }));
+      row.forEach((value) => {
+        const cell = el("td", { text: String(value) });
+        if (value > 0 && biggest > 0) cell.style.background = "rgba(168, 213, 186, " + (0.15 + 0.7 * (value / biggest)).toFixed(2) + ")";
+        if (value > 0 && biggest > 0 && value / biggest > 0.5) cell.style.color = "#14201a";
+        tr.append(cell);
+      });
+      body.append(tr);
+    });
+    table.append(body);
+    return el("div", { class: "table-wrap" }, table);
+  }
+
+  function renderScores(data) {
+    applyLabel(data);
+    if (!data.available) {
+      showState("scores", "", data.message);
+      return;
+    }
+    const parts = showBody("scores");
+    clear(parts.body);
+    const human = data.human || {};
+    parts.body.append(
+      el("p", { class: "note", text: "Every model below is scored on the same " + fmtInt(data.n_scored) + " hand-labelled comments (" + fmtInt(data.n_labelled) + " have a valid label)." + (data.synthetic ? " This is synthetic data, so these are not real-world scores." : "") }),
+    );
+    if (human.agreement !== null && human.agreement !== undefined) {
+      parts.body.append(el("p", { class: "legend" }, el("i"), "The gold line is how often the two human labellers agree (" + fmtShare(human.agreement) + ", kappa " + fmtNumber(human.kappa) + ", " + human.n + " comments)."));
+    } else if (human.note) {
+      parts.body.append(el("p", { class: "legend", text: "Human agreement: " + human.note + "." }));
+    }
+    const leaders = el("div", { class: "leaders" });
+    for (const row of data.scores || []) {
+      const fill = el("span", { class: "fill" });
+      const track = el("div", { class: "track", role: "img", "aria-label": row.model + " accuracy " + fmtShare(row.accuracy) }, fill);
+      if (human.agreement !== null && human.agreement !== undefined) {
+        const marker = el("span", { class: "ceiling" });
+        marker.style.left = Math.min(100, Number(human.agreement) * 100) + "%";
+        track.append(marker);
+      }
+      requestAnimationFrame(() => { fill.style.width = (row.accuracy === null ? 0 : Math.min(100, Number(row.accuracy) * 100)) + "%"; });
+      leaders.append(
+        el("div", { class: "leader " + row.kind },
+          el("div", { class: "who" }, row.model, el("small", { text: MODEL_KIND[row.kind] || row.kind })),
+          track,
+          el("div", { class: "nums" }, el("b", { text: fmtShare(row.accuracy) }), " accuracy · macro-F1 " + fmtShare(row.macro_f1) + " · kappa " + fmtNumber(row.kappa) + " · n=" + row.n_scored)),
+      );
+    }
+    parts.body.append(leaders);
+
+    const notScored = Object.entries(data.not_scored || {});
+    if (notScored.length) {
+      parts.body.append(el("p", { class: "note", text: notScored.map(([model, reason]) => model + ": not scored (" + reason + ")").join(" · ") }));
+    }
+    const warnings = [...(data.warnings || [])];
+    for (const [kind, count] of Object.entries(data.problems || {})) warnings.push("Label problem “" + pretty(kind) + "”: " + count + " (left out of the affected score).");
+    if (warnings.length) {
+      const list = el("ul");
+      for (const text of warnings) list.append(el("li", { text }));
+      parts.body.append(el("div", { class: "warns" }, list));
+    }
+
+    const groupTables = el("div");
+    (data.scores || []).filter((row) => row.kind !== "baseline").forEach((row, index) => {
+      const rows = (data.per_group || []).filter((item) => item.model === row.model);
+      const table = el("table");
+      makeTable(
+        table,
+        [
+          { label: "Group", render: (item) => el("span", {}, dot(groupColor(item.group)), item.group) },
+          { label: "Precision", render: (item) => undefinedOr(item.precision, fmtShare) },
+          { label: "Recall", render: (item) => undefinedOr(item.recall, fmtShare) },
+          { label: "F1", render: (item) => undefinedOr(item.f1, fmtShare) },
+          { label: "Labelled", render: (item) => item.support },
+          { label: "Note", wrap: true, render: (item) => item.note },
+        ],
+        rows,
+      );
+      groupTables.append(el("details", { class: "more", open: index === 0 ? "" : null }, el("summary", { text: "Per-group results: " + row.model }), el("div", { class: "table-wrap" }, table)));
+    });
+    parts.body.append(groupTables);
+
+    const matrices = el("div");
+    for (const item of data.confusion || []) {
+      if (item.model.indexOf("baseline") >= 0) continue;
+      matrices.append(el("details", { class: "more" }, el("summary", { text: "Confusion matrix: " + item.model }), heatTable(item.model, data.groups || [], item.rows), el("p", { class: "heat-note", text: "Each row is the true group. Brighter cells hold more comments." })));
+    }
+    parts.body.append(matrices);
+
+    const coverage = el("table");
+    makeTable(
+      coverage,
+      [
+        { label: "Model" },
+        { label: "Predictions found", render: (item) => fmtInt(item.predictions_found) },
+        { label: "Labelled comments covered", render: (item) => fmtInt(item.labelled_covered) },
+        { label: "In the shared set", render: (item) => fmtInt(item.in_shared_set) },
+      ].map((column) => (column.render ? column : { ...column, render: (item) => item.model })),
+      data.coverage || [],
+    );
+    parts.body.append(el("details", { class: "more" }, el("summary", { text: "How many comments each model covered" }), el("div", { class: "table-wrap" }, coverage)));
+  }
+
+  async function loadScores() {
+    showState("scores", "loading", "Loading…");
+    try {
+      renderScores(await api("/score"));
+    } catch (problem) {
+      if (problem.code === "offline") throw problem;
+      showProblem("scores", problem, loadScores);
+    }
+  }
+
+  // ---------- sorting ----------
+
+  function sortUi(status) {
+    const wrap = document.getElementById("sort-progress");
+    const fill = document.getElementById("sort-progress-fill");
+    const text = document.getElementById("sort-progress-text");
+    const button = document.getElementById("sort-button");
+    if (status.state === "running") {
+      wrap.hidden = false;
+      fill.style.width = (status.total ? Math.min(100, (status.processed / status.total) * 100) : 0) + "%";
+      text.textContent = "Sorting with " + status.model + ": " + fmtInt(status.processed) + " of " + fmtInt(status.total) + " comments.";
+      button.setAttribute("aria-busy", "true");
+    } else {
+      button.removeAttribute("aria-busy");
+      if (status.state === "failed") {
+        wrap.hidden = false;
+        fill.style.width = "0";
+        text.textContent = "The sort stopped: " + (status.error_message || "unknown problem") + " Answers already saved are kept.";
+      } else {
+        wrap.hidden = true;
+      }
+    }
+  }
+
+  async function pollSort() {
+    clearTimeout(sortTimer);
+    try {
+      const status = await api("/sort/status");
+      applyLabel(status);
+      sortUi(status);
+      if (status.state === "running") {
+        sortTimer = setTimeout(pollSort, 1000);
+      } else if (status.state === "done") {
+        await refreshResultsAndScores();
+      }
+    } catch (problem) {
+      setBackend(false, "Backend not running");
+    }
+  }
+
+  async function startSort() {
+    const model = $("#sorter-select").value;
+    try {
+      const status = await api("/sort", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }) });
+      sortUi(status);
+      sortTimer = setTimeout(pollSort, 800);
+    } catch (problem) {
+      if (problem.code === "sort_running") {
+        pollSort();
+        return;
+      }
+      sortUi({ state: "failed", error_message: problem.message });
+      if (problem.code === "offline") setBackend(false, "Backend not running");
+    }
+  }
+
+  // ---------- starting up ----------
+
+  async function refreshResultsAndScores() {
+    const outcomes = await Promise.allSettled([loadResults(), loadScores()]);
+    if (outcomes.some((outcome) => outcome.status === "rejected" && outcome.reason && outcome.reason.code === "offline")) {
+      goOffline();
+    }
+  }
+
+  function goOffline() {
+    setBackend(false, "Backend not running");
+    allResultStates("error", "The backend is not running.");
+    showState("scores", "error", "The backend is not running.");
+    showState("report", "error", "The backend is not running.");
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(refreshAll, 8000);
+  }
+
+  async function refreshAll() {
+    if (busyRefresh) return;
+    busyRefresh = true;
+    clearTimeout(retryTimer);
+    try {
+      const status = await api("/sort/status");
+      setBackend(true, "Backend connected");
+      applyLabel(status);
+      sortUi(status);
+      if (status.state === "running") sortTimer = setTimeout(pollSort, 1000);
+      await refreshResultsAndScores();
+    } catch (problem) {
+      if (problem.code === "offline") goOffline();
+      else setBackend(false, problem.message);
+    } finally {
+      busyRefresh = false;
+    }
+  }
+
+  function fillSelect(select, values, selected) {
+    for (const value of values) {
+      const option = el("option", { value, text: value });
+      if (value === selected) option.selected = true;
+      select.append(option);
+    }
+  }
+
+  function start() {
+    fillSelect($("#model-select"), RESULT_MODELS, RESULT_MODELS[0]);
+    fillSelect($("#sorter-select"), SORT_MODELS, SORT_MODELS[0]);
+    for (const id of ["model-select", "period-select", "topn-select"]) {
+      document.getElementById(id).addEventListener("change", () => {
+        loadResults().catch(goOffline);
+      });
+    }
+    document.getElementById("refresh-button").addEventListener("click", refreshAll);
+    document.getElementById("sort-button").addEventListener("click", startSort);
+    document.getElementById("report-button").addEventListener("click", writeReport);
+    showState("report", "", "Click “Write the brief” to turn the counted numbers into a short report.");
+    refreshAll();
+  }
+
+  start();
+})();
