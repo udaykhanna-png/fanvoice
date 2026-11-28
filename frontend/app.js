@@ -28,14 +28,37 @@
 
   const MODEL_KIND = { gemma: "Gemma, local model", ml: "Classical ML, out-of-fold", baseline: "Baseline, not a model" };
 
-  // One colour per group, by its position in the backend's fixed group order.
-  const GROUP_COLORS = ["#a8d5ba", "#8fb8d9", "#dcc88e", "#d98a8a", "#b5a2d6", "#8a949a", "#c99a73"];
-  const TOPIC_COLORS = ["#a8d5ba", "#8fb8d9", "#dcc88e", "#b5a2d6", "#c99a73", "#d98a8a", "#8a949a", "#7fc4bd"];
-  const MUTED = "#9fada5";
-  const LINE = "#394046";
-  const TEXT = "#ecefe9";
-  const DANGER = "#d98a8a";
-  const ACCENT = "#a8d5ba";
+  // Colours are defined once, in style.css, for both the light and the dark theme. The charts read them from
+  // there (loadTheme), so a chart always matches the page. One colour per group, by its position in the
+  // backend's fixed group order. All values are 6-digit hex, so "99" and "22" can be added for transparency.
+  let GROUP_COLORS = [];
+  let TOPIC_COLORS = [];
+  let MUTED = "#999999";
+  let LINE = "#444444";
+  let DANGER = "#cc6666";
+  let ACCENT = "#66aa88";
+  let ACCENT_INK = "#111111";
+  let IDLE_BAR = "#667766";
+  let axisStyle = {};
+
+  function loadTheme() {
+    const style = getComputedStyle(document.documentElement);
+    const read = (name, fallback) => style.getPropertyValue(name).trim() || fallback;
+    GROUP_COLORS = [1, 2, 3, 4, 5, 6, 7].map((n) => read("--g" + n, "#999999"));
+    TOPIC_COLORS = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => read("--t" + n, "#999999"));
+    MUTED = read("--muted", MUTED);
+    LINE = read("--line", LINE);
+    DANGER = read("--danger", DANGER);
+    ACCENT = read("--accent", ACCENT);
+    ACCENT_INK = read("--accent-ink", ACCENT_INK);
+    IDLE_BAR = read("--idle-bar", IDLE_BAR);
+    axisStyle = { grid: { color: LINE }, ticks: { color: MUTED } };
+  }
+
+  function withAlpha(hex, alpha) {
+    const value = parseInt(hex.slice(1), 16);
+    return "rgba(" + ((value >> 16) & 255) + ", " + ((value >> 8) & 255) + ", " + (value & 255) + ", " + alpha + ")";
+  }
 
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const charts = {};
@@ -279,6 +302,14 @@
   function drawChart(id, config) {
     // A redraw (new set, live refresh while sorting) stops the old chart's animation first, and does not
     // animate again: destroying a chart in the middle of an animation threw an error in the console.
+    // The same kind of chart is updated in place, without animation: nothing is destroyed while it is moving.
+    const existing = charts[id];
+    if (existing && existing.config.type === config.type && chartDefaults()) {
+      existing.data = config.data;
+      existing.options = Object.assign({}, config.options, { animation: false });
+      existing.update("none");
+      return;
+    }
     const redraw = Boolean(charts[id]);
     if (redraw) {
       charts[id].stop();
@@ -290,29 +321,6 @@
     const options = redraw ? Object.assign({}, config.options, { animation: false }) : config.options;
     charts[id] = new Chart(canvas, Object.assign({}, config, { options }));
   }
-
-  const centerText = {
-    id: "centerText",
-    afterDraw(chart, args, options) {
-      if (!options || !options.text) return;
-      const area = chart.chartArea;
-      const ctx = chart.ctx;
-      const x = (area.left + area.right) / 2;
-      const y = (area.top + area.bottom) / 2;
-      ctx.save();
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillStyle = TEXT;
-      ctx.font = "600 26px ui-serif, Georgia, serif";
-      ctx.fillText(options.text, x, y - 8);
-      ctx.fillStyle = MUTED;
-      ctx.font = "12px " + Chart.defaults.font.family;
-      ctx.fillText(options.caption, x, y + 14);
-      ctx.restore();
-    },
-  };
-
-  const axisStyle = { grid: { color: LINE }, ticks: { color: MUTED } };
 
   // ---------- rendering the results ----------
 
@@ -367,21 +375,25 @@
     }
     showBody("groups");
     const counted = (data.coverage || []).find((row) => row.item === "counted");
+    document.getElementById("groups-caption").textContent = counted ? fmtInt(counted.count) + " comments counted" : "";
     drawChart("groups-chart", {
-      type: "doughnut",
-      plugins: [centerText],
+      type: "bar",
       data: {
         labels: rows.map((row) => row.group),
         datasets: [
-          { label: "All comments", data: rows.map((row) => row.count), backgroundColor: rows.map((row) => groupColor(row.group)), borderColor: "#262b2f", borderWidth: 2 },
-          { label: "Mixed-language", data: rows.map((row) => row.mixed), backgroundColor: rows.map((row) => groupColor(row.group) + "99"), borderColor: "#262b2f", borderWidth: 2 },
+          { label: "Not mixed", data: rows.map((row) => row.not_mixed), backgroundColor: rows.map((row) => groupColor(row.group)), borderRadius: 4, borderSkipped: false },
+          { label: "Mixed language", data: rows.map((row) => row.mixed), backgroundColor: rows.map((row) => groupColor(row.group) + "66"), borderColor: rows.map((row) => groupColor(row.group)), borderWidth: 1, borderRadius: 4, borderSkipped: false },
         ],
       },
       options: {
-        cutout: "52%",
+        indexAxis: "y",
         plugins: {
-          legend: { position: "bottom", labels: { color: MUTED, boxWidth: 12, padding: 12 } },
-          centerText: counted ? { text: fmtInt(counted.count), caption: "comments counted" } : null,
+          legend: { display: false },
+          tooltip: { callbacks: { label: (item) => item.dataset.label + ": " + fmtInt(item.parsed.x) } },
+        },
+        scales: {
+          x: { ...axisStyle, stacked: true, ticks: { color: MUTED, callback: (value) => fmtInt(value) } },
+          y: { stacked: true, grid: { display: false }, ticks: { color: MUTED } },
         },
       },
     });
@@ -391,11 +403,11 @@
         { label: "Group", render: (row) => el("span", {}, dot(groupColor(row.group)), row.group) },
         { label: "Comments", render: (row) => fmtInt(row.count) },
         { label: "Mixed language", render: (row) => fmtInt(row.mixed) },
-        { label: "Other", render: (row) => fmtInt(row.not_mixed) },
+        { label: "Not mixed", render: (row) => fmtInt(row.not_mixed) },
         { label: "Share", render: (row) => fmtPercent(row.share_pct) },
       ],
       rows,
-      "Outer ring: all comments. Inner ring: mixed-language comments.",
+      "The paler part of each bar is the mixed-language comments.",
     );
   }
 
@@ -414,7 +426,7 @@
         datasets: [{
           label: "Complaints, % of the video's comments",
           data: rows.map((row) => row.complaint_pct),
-          backgroundColor: rows.map((row) => (worst.has(row.video_id) ? DANGER : "#5d6b64")),
+          backgroundColor: rows.map((row) => (worst.has(row.video_id) ? DANGER : IDLE_BAR)),
           borderRadius: 6,
         }],
       },
@@ -641,8 +653,8 @@
       const tr = el("tr", {}, el("th", { scope: "row", text: groups[rowIndex] }));
       row.forEach((value) => {
         const cell = el("td", { text: String(value) });
-        if (value > 0 && biggest > 0) cell.style.background = "rgba(168, 213, 186, " + (0.15 + 0.7 * (value / biggest)).toFixed(2) + ")";
-        if (value > 0 && biggest > 0 && value / biggest > 0.5) cell.style.color = "#14201a";
+        if (value > 0 && biggest > 0) cell.style.background = withAlpha(ACCENT, (0.15 + 0.7 * (value / biggest)).toFixed(2));
+        if (value > 0 && biggest > 0 && value / biggest > 0.5) cell.style.color = ACCENT_INK;
         tr.append(cell);
       });
       body.append(tr);
@@ -1088,6 +1100,12 @@
   }
 
   function start() {
+    loadTheme();
+    // The computer's light or dark setting can change while the page is open: read the colours again and redraw.
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+      loadTheme();
+      refreshAll();
+    });
     fillSelect($("#model-select"), RESULT_MODELS, RESULT_MODELS[0]);
     fillSelect($("#sorter-select"), SORT_MODELS, SORT_MODELS[0]);
     setAmountOptions(false);

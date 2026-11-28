@@ -261,7 +261,7 @@ def test_the_page_shows_where_the_topics_came_from() -> None:
 
 
 def test_a_chart_is_stopped_before_it_is_destroyed_and_not_animated_again() -> None:
-    body = JS[JS.index("function drawChart"):JS.index("const centerText")]
+    body = JS[JS.index("function drawChart"):JS.index("// ---------- rendering the results")]
     assert body.index(".stop()") < body.index(".destroy()") and "animation: false" in body
 
 
@@ -312,3 +312,45 @@ def test_saved_results_from_another_model_are_found_instead_of_showing_nothing_s
     assert "async function modelWithResults()" in JS and "fetchResults(false, true)" in JS
     # The retry button gets a click event as its argument; loadResults must still pass only `false`.
     assert "function loadResults() {\n    return fetchResults(false);" in JS
+
+
+# --- The design pass: light and dark themes, bars, hover zoom ---------------------------------------------------------
+
+
+def test_there_is_a_dark_and_a_light_theme_that_follow_the_computers_setting() -> None:
+    assert "@media (prefers-color-scheme: light)" in CSS and "color-scheme: dark" in CSS and "color-scheme: light" in CSS
+    light = CSS[CSS.index("@media (prefers-color-scheme: light)"):]
+    for name in ("--bg", "--surface", "--text", "--muted", "--accent", "--danger", "--g1", "--g7", "--t1", "--t8"):
+        assert f"{name}:" in CSS.split("@media (prefers-color-scheme: light)")[0], f"dark {name}"
+        assert f"{name}:" in light, f"light {name}"
+
+
+def test_the_charts_take_their_colours_from_the_stylesheet_and_redraw_when_the_theme_changes() -> None:
+    assert 'read("--g" + n' in JS and "function loadTheme()" in JS
+    assert "prefers-color-scheme: dark" in JS and "loadTheme();\n      refreshAll();" in JS
+    for typed_in in ("#a8d5ba", "#262b2f", "#5d6b64", "#14201a", "rgba(168, 213, 186"):
+        assert typed_in not in JS, typed_in  # the dark theme's colours live in style.css only
+
+
+def test_the_groups_chart_is_a_bar_chart_with_the_mixed_part_paler() -> None:
+    body = JS[JS.index("function renderGroups"):JS.index("function renderComplaints")]
+    assert 'type: "bar"' in body and "doughnut" not in body and "groups-caption" in body
+    assert "centerText" not in JS
+
+
+def test_things_grow_a_little_under_the_cursor_but_not_for_people_who_want_less_motion() -> None:
+    block = CSS[CSS.index("/* Hover:"):CSS.index("/* Gentle entrance")]
+    assert block.lstrip("/* ").startswith("Hover") and "@media (prefers-reduced-motion: no-preference)" in block
+    for selector in (".runner:hover", ".hero-card:hover", "button:hover:not(:disabled)", ".steps li:hover"):
+        assert selector in block, selector
+    assert "scale(1.0" in block
+
+
+def test_the_entrance_animation_does_not_hold_a_transform_that_would_block_the_hover_zoom() -> None:
+    assert ".block, .hero-card, .runner { animation: rise 0.5s ease backwards; }" in CSS
+    assert "ease both" not in CSS
+
+
+def test_a_chart_of_the_same_kind_is_updated_in_place_instead_of_destroyed() -> None:
+    body = JS[JS.index("function drawChart"):JS.index("// ---------- rendering the results")]
+    assert 'existing.update("none")' in body and body.index('existing.update("none")') < body.index(".destroy()")
