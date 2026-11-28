@@ -23,7 +23,7 @@ import pytest
 from openpyxl import Workbook, load_workbook
 from sklearn.metrics import cohen_kappa_score
 
-from backend import collector, labelmerge
+from backend import collector, datasets, labelmerge
 from backend.groups import GROUPS
 from backend.labelmerge import LabelMergeError, finish, merge, read_sheet, write_merge
 
@@ -306,3 +306,87 @@ def test_the_module_never_looks_at_model_answers_or_the_answer_key() -> None:
     source = Path(labelmerge.__file__).read_text(encoding="utf-8").lower()
     for banned in ("ollama", "results.csv", "intended.csv", "sorter", "oof_predictions"):
         assert banned not in source, banned
+
+
+# --- the same two steps for a comment set added through the page -----------------------------------------------------
+
+def make_set(data_dir: Path) -> str:
+    rows = "comment\n" + "\n".join(f"set comment {i} wombat" for i in range(1, 9)) + "\n"
+    dataset, _ = datasets.add_file(data_dir, rows.encode(), "mine.csv", synthetic=False)
+    return dataset.id
+
+
+def set_sheet(data_dir: Path, set_id: str, name: str, labels: list[str]) -> Path:
+    folder = data_dir / "uploads" / set_id / "labelling"
+    folder.mkdir(parents=True, exist_ok=True)
+    book = Workbook()
+    ws = book.active
+    ws.title = "Label"
+    ws.append(["comment_id", "text", "label", "notes"])
+    ids = pd.read_csv(data_dir / "uploads" / set_id / "comments.csv", dtype=str)
+    for cid, text, label in zip(ids["comment_id"], ids["text"], labels):
+        ws.append([cid, text, label or None, None])
+    path = folder / name
+    book.save(path)
+    return path
+
+
+def test_the_two_steps_for_a_set_stay_inside_the_sets_folder(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(collector, "DATA_DIR", data_dir)
+    set_id = make_set(data_dir)
+    set_sheet(data_dir, set_id, "A.xlsx", A_LABELS)
+    set_sheet(data_dir, set_id, "B.xlsx", ["praise", "question", "spam", "complaint", "suggestion", "other", "praise", "praise"])
+    assert labelmerge.main(["merge", "--set", set_id, "--a", "A.xlsx", "--b", "B.xlsx"]) == 0   # names inside the set's folder
+    out = capsys.readouterr().out
+    assert "Labelled by both (used): 7" in out and "wombat" not in out
+    folder = data_dir / "uploads" / set_id / "labelling"
+    assert sorted(p.name for p in folder.iterdir()) == ["A.xlsx", "B.xlsx", "disagreements.xlsx", "merged_draft.csv"]
+    assert list((data_dir / "labelling").iterdir()) == [], "nothing leaks into the demo's folder"
+
+    book = load_workbook(folder / "disagreements.xlsx")
+    for row in book["Label"].iter_rows(min_row=2):
+        row[4].value = "complaint" if row[2].value == "praise" else row[3].value
+    book.save(folder / "disagreements.xlsx")
+    assert labelmerge.main(["finish", "--set", set_id]) == 0
+    out = capsys.readouterr().out
+    assert f"uploads/{set_id}/labels.csv" in out and "frozen" in out
+    labels = data_dir / "uploads" / set_id / "labels.csv"
+    assert labels.is_file() and not (data_dir / "labels.csv").exists()
+    assert not labels.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+
+
+def test_a_set_that_does_not_exist_is_refused_with_a_plain_message(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(collector, "DATA_DIR", data_dir)
+    for argv in (["merge", "--set", "abcdefabcdef", "--a", "A.xlsx", "--b", "B.xlsx"], ["finish", "--set", "abcdefabcdef"],
+                 ["finish", "--set", "../x"]):
+        assert labelmerge.main(argv) == 1
+        assert "comment set" in capsys.readouterr().out
+    with pytest.raises(LabelMergeError):
+        finish(data_dir, "abcdefabcdef")
+
+
+def test_a_sets_labels_are_never_overwritten(data_dir: Path) -> None:
+    set_id = make_set(data_dir)
+    set_sheet(data_dir, set_id, "A.xlsx", A_LABELS[:6] + ["", ""])
+    set_sheet(data_dir, set_id, "B.xlsx", A_LABELS[:6] + ["", ""])
+    folder = data_dir / "uploads" / set_id / "labelling"
+    write_merge(merge(folder / "A.xlsx", folder / "B.xlsx", data_dir), data_dir, set_id)
+    finish(data_dir, set_id)
+    with pytest.raises(LabelMergeError, match="already exists"):
+        finish(data_dir, set_id)
+
+
+def test_the_labels_of_a_set_are_accepted_by_score_py(data_dir: Path) -> None:
+    from backend import score
+    set_id = make_set(data_dir)
+    set_sheet(data_dir, set_id, "A.xlsx", A_LABELS[:6] + ["", ""])
+    set_sheet(data_dir, set_id, "B.xlsx", A_LABELS[:6] + ["", ""])
+    folder = data_dir / "uploads" / set_id / "labelling"
+    write_merge(merge(folder / "A.xlsx", folder / "B.xlsx", data_dir), data_dir, set_id)
+    finish(data_dir, set_id)
+    check = score.check_labels(score.load_labels(data_dir / "uploads" / set_id / "labels.csv", data_dir), strict=True)
+    assert len(check.scoring) == 6

@@ -12,6 +12,8 @@ Two steps, run by hand:
 Run:
     .venv/bin/python -m backend.labelmerge merge --a A_done.xlsx --b B_done.xlsx
     .venv/bin/python -m backend.labelmerge finish
+Add --set <id> to either step for a comment set added through the page: the files then live in that set's
+own folder (data/uploads/<id>/labelling/) and the frozen labels are data/uploads/<id>/labels.csv.
 
 What this file never does: label anything itself, look at a model's answer, read the synthetic
 generator's intended groups (a sheet with that column is refused), overwrite a file that exists
@@ -33,7 +35,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from backend import collector, score
+from backend import collector, datasets, score
 from backend.groups import GROUPS
 
 LABELLING_DIR: str = "labelling"
@@ -182,9 +184,20 @@ def _refuse_existing(paths: list[Path]) -> None:
         )
 
 
-def write_merge(result: MergeResult, data_dir: Path = collector.DATA_DIR) -> list[Path]:
-    """Write merged_draft.csv and disagreements.xlsx into data/labelling/."""
-    folder = Path(data_dir) / LABELLING_DIR
+def _where(data_dir: Path, set_id: str | None) -> tuple[Path, Path]:
+    """(the folder for sheets and drafts, the path of the frozen labels file)."""
+    if set_id is None:
+        return Path(data_dir) / LABELLING_DIR, Path(data_dir) / LABELS_NAME
+    try:
+        info = datasets.get_dataset(Path(data_dir), set_id)
+    except datasets.DatasetError as error:
+        raise LabelMergeError(str(error)) from None
+    return datasets.labelling_dir(Path(data_dir), info.id), Path(data_dir) / datasets.labels_file(info.id)
+
+
+def write_merge(result: MergeResult, data_dir: Path = collector.DATA_DIR, set_id: str | None = None) -> list[Path]:
+    """Write merged_draft.csv and disagreements.xlsx into data/labelling/ (or the set's labelling folder)."""
+    folder, _ = _where(data_dir, set_id)
     draft_path, sheet_path = folder / DRAFT_NAME, folder / DISAGREEMENTS_NAME
     _refuse_existing([draft_path, sheet_path])
     folder.mkdir(parents=True, exist_ok=True)
@@ -215,10 +228,9 @@ def write_merge(result: MergeResult, data_dir: Path = collector.DATA_DIR) -> lis
     return [draft_path, sheet_path]
 
 
-def finish(data_dir: Path = collector.DATA_DIR) -> pd.DataFrame:
+def finish(data_dir: Path = collector.DATA_DIR, set_id: str | None = None) -> pd.DataFrame:
     """Combine the draft and the agreed disagreements into data/labels.csv (read-only)."""
-    folder = Path(data_dir) / LABELLING_DIR
-    out_path = Path(data_dir) / LABELS_NAME
+    folder, out_path = _where(data_dir, set_id)
     _refuse_existing([out_path])
     draft_path = folder / DRAFT_NAME
     if not draft_path.is_file():
@@ -249,12 +261,12 @@ def finish(data_dir: Path = collector.DATA_DIR) -> pd.DataFrame:
     return final
 
 
-def _locate(name: str, data_dir: Path) -> Path:
-    """The path as given, or else a file of that name in data/labelling/ (so A_done.xlsx is enough)."""
+def _locate(name: str, data_dir: Path, set_id: str | None = None) -> Path:
+    """The path as given, or else a file of that name in the labelling folder (so A_done.xlsx is enough)."""
     given = Path(name)
     if given.is_file():
         return given
-    inside = Path(data_dir) / LABELLING_DIR / name
+    inside = _where(data_dir, set_id)[0] / name
     return inside if inside.is_file() else given
 
 
@@ -275,27 +287,31 @@ def main(argv: list[str]) -> int:
     merge_parser = steps.add_parser("merge", help="merge the two finished sheets")
     merge_parser.add_argument("--a", required=True, help="labeller A's .xlsx, a path inside data/")
     merge_parser.add_argument("--b", required=True, help="labeller B's .xlsx, a path inside data/")
-    steps.add_parser("finish", help="write data/labels.csv once every disagreement is agreed")
+    finish_parser = steps.add_parser("finish", help="write data/labels.csv once every disagreement is agreed")
+    for each in (merge_parser, finish_parser):
+        each.add_argument("--set", dest="set_id", help="a comment set added through the page (its id)")
     args = parser.parse_args(argv)
 
     data_dir = collector.DATA_DIR
     try:
         if args.step == "merge":
-            result = merge(_locate(args.a, data_dir), _locate(args.b, data_dir), data_dir)
+            _where(data_dir, args.set_id)                       # a bad set id stops here, with a plain message
+            result = merge(_locate(args.a, data_dir, args.set_id), _locate(args.b, data_dir, args.set_id), data_dir)
             for line in _summary(result):
                 print(line)
-            for path in write_merge(result, data_dir):
+            for path in write_merge(result, data_dir, args.set_id):
                 print(f"Wrote {path.relative_to(data_dir.parent)}")
             print("Next: agree on a label for each comment in disagreements.xlsx (column `label`), then run finish.")
         else:
-            final = finish(data_dir)
+            final = finish(data_dir, args.set_id)
             counts = final["label"].value_counts()
-            print(f"Wrote {LABELS_NAME} with {len(final)} comments, read-only. It is frozen: do not edit it.")
+            labels_path = _where(data_dir, args.set_id)[1]
+            print(f"Wrote {labels_path.relative_to(data_dir)} with {len(final)} comments, read-only. It is frozen: do not edit it.")
             print("Labels per group: " + ", ".join(f"{group} {int(counts.get(group, 0))}" for group in GROUPS))
             few = [group for group in GROUPS if int(counts.get(group, 0)) < TOO_FEW]
             if few:
                 print(f"Fewer than {TOO_FEW} labels (score.py will warn): {', '.join(few)}.")
-            digest = hashlib.sha256((data_dir / LABELS_NAME).read_bytes()).hexdigest()
+            digest = hashlib.sha256(labels_path.read_bytes()).hexdigest()
             print(f"sha256: {digest}")
     except (LabelMergeError, score.ScoreError) as error:
         print(f"Error: {error}")

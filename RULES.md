@@ -350,9 +350,11 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 - Keep a raw upload, or a username.
 - Take a path from the caller. A file name is only used for its ending (`.csv` or `.xlsx`) and, cleaned to letters, digits, spaces, dots and dashes, as the display name. Ids must match `^[0-9a-f]{12}$`; a symlink is never followed.
 - Accept a set without being told whether it is **real or synthetic**. There is no default, and the banner follows the set that is showing (global rule 13).
-- Share results between sets: each set has its own `results.csv`, so comment ids never mix. Sets added through the page are never scored (nobody has labelled them), and the labelled pick of `POST /sort` works only on the demo comments.
+- Share results between sets: each set has its own `results.csv`, so comment ids never mix. A set is scored (`GET /score`, and the labelled pick of `POST /sort`) only against **its own** frozen hand labels, `data/uploads/<id>/labels.csv`, never the demo's, and the demo is never scored against a set's. Until that file exists, `/score` says how to make it. The classical models are not scored for an added set (no out-of-fold predictions for it, and the demo's are never used), and the message says so.
 - Touch the network or the model, or put comment text in an error message.
 - Be committed to git: `data/uploads/` is in `.gitignore`.
+
+- Hold the set's label sheets, draft merge and frozen labels (`labelling/` and `labels.csv` inside the set's folder, see `labelsheet.py` and `labelmerge.py` with `--set <id>`). Deleting the set deletes them too.
 
 **Tests:** hand-made files in `tmp_path`; usernames never stored; the temporary file is gone after a success and after every failure; bad types, empty, binary, fake `.xlsx`, zip-bomb, too big, too many comments, too many sets; path-like names; real-or-synthetic required; deleting stays inside `data/uploads/`; pasted-line rules.
 
@@ -363,7 +365,7 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 **Job:** Make the blank label sheets for the two human labellers, then merge their finished sheets into the frozen `data/labels.csv`. Run by hand, not by the API.
 
 **Allowed**
-- `labelsheet.py`: pick a fixed random sample (seed 42) of cleaned comments and write one `.xlsx` per labeller into `data/labelling/`, with only `comment_id`, `text`, an empty `label` (dropdown of the 7 groups) and `notes`. The two sheets hold the same comments in a different order. `--synthetic` or `--real` is required, and the sheet says so.
+- `labelsheet.py`: pick a fixed random sample (seed 42) of cleaned comments and write one `.xlsx` per labeller into `data/labelling/` (or, with `--set <id>`, into that comment set's own folder, taking real or synthetic from the set), with only `comment_id`, `text`, an empty `label` (dropdown of the 7 groups) and `notes`. The two sheets hold the same comments in a different order. `--synthetic` or `--real` is required, and the sheet says so.
 - `labelmerge.py merge`: read both finished sheets, keep the comments **both** people labelled, check them, write `data/labelling/merged_draft.csv` and `data/labelling/disagreements.xlsx` (the comments they labelled differently, with an empty `label` for them to agree on), and print agreement and kappa.
 - `labelmerge.py finish`: write `data/labels.csv` (`comment_id, label_a, label_b, label, notes`) once every disagreement has an agreed label from the 7 groups, and make it read-only.
 
@@ -373,7 +375,7 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 - Overwrite a sheet, the draft, the disagreements sheet or `data/labels.csv` that already exists. They may hold the team's decisions or frozen labels. To start again, move or delete the file by hand.
 - Write a labels file with a blank, misspelt or unresolved label. It stops and lists the comment ids.
 - Print comment text. Messages name comment ids only.
-- Put `data/labelling/` in git. Only the finished `data/labels.csv` is committed.
+- Put `data/labelling/` in git. Only the finished `data/labels.csv` is committed. Sheets, drafts and labels of a set added through the page live in `data/uploads/<id>/`, which is never committed (the sheets hold real comment text).
 
 **Tests:** fake sheets with hand-worked agreement and kappa; both-labelled-only rule; misspelt, duplicate, missing-id and changed-text rows stop the merge by id; nothing is overwritten; `finish` refuses an open disagreement; `score.py` accepts the finished file.
 

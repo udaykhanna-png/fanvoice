@@ -114,3 +114,69 @@ def test_the_module_never_reads_the_labels_or_the_answer_key() -> None:
     source = Path(labelsheet.__file__).read_text(encoding="utf-8").lower()
     for banned in ("intended.csv", "results.csv\"", "score", "ollama", "labels.csv\""):
         assert banned not in source.replace("data/results.csv", "").replace("data/labels.csv", ""), banned
+
+
+# --- sheets for a comment set added through the page ----------------------------------------------------------------
+
+def a_set(data: Path, synthetic: bool, n: int = 30) -> str:
+    from backend import datasets
+    rows = "comment\n" + "\n".join(f"secretword number {i}" for i in range(n)) + "\n"
+    dataset, _ = datasets.add_file(data, rows.encode(), "mine.csv", synthetic=synthetic)
+    return dataset.id
+
+
+@pytest.fixture
+def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    folder = tmp_path / "data"
+    folder.mkdir()
+    monkeypatch.setattr(labelsheet.collector, "DATA_DIR", folder)
+    return folder
+
+
+def test_sheets_for_a_set_go_into_the_sets_own_folder_and_take_real_or_synthetic_from_the_set(
+    data_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real, made_up = a_set(data_dir, False), a_set(data_dir, True)
+    assert labelsheet.main(["--set", real, "--count", "10"]) == 0
+    assert labelsheet.main(["--set", made_up, "--count", "10"]) == 0
+    out = capsys.readouterr().out
+    assert "secretword" not in out and f"uploads/{real}/labelling/labeller_A.xlsx" in out
+    assert not (data_dir / "labelling").exists(), "the demo's folder is not used"
+
+    def guide(set_id: str) -> str:
+        book = load_workbook(data_dir / "uploads" / set_id / "labelling" / "labeller_A.xlsx")
+        return " ".join(row[0] for row in book["How to label"].iter_rows(values_only=True))
+
+    assert "SYNTHETIC" not in guide(real) and "SYNTHETIC" in guide(made_up)
+
+
+def test_the_sets_sheets_hold_only_that_sets_comments(data_dir: Path) -> None:
+    set_id = a_set(data_dir, False)
+    labelsheet.main(["--set", set_id, "--count", "12"])
+    sheet = load_workbook(data_dir / "uploads" / set_id / "labelling" / "labeller_B.xlsx")["Label"]
+    texts = [row[1] for row in sheet.iter_rows(min_row=2, values_only=True)]
+    assert len(texts) == 12 and all(t.startswith("secretword number") for t in texts)
+
+
+def test_set_never_overwrites_and_refuses_a_bad_id_or_too_big_a_count(
+    data_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    set_id = a_set(data_dir, False)
+    assert labelsheet.main(["--set", set_id, "--count", "10"]) == 0
+    capsys.readouterr()
+    assert labelsheet.main(["--set", set_id, "--count", "10"]) == 1
+    assert "already exists" in capsys.readouterr().out
+    assert labelsheet.main(["--set", "abcdefabcdef", "--count", "5"]) == 1
+    assert "no such comment set" in capsys.readouterr().out
+    assert labelsheet.main(["--set", "../x", "--count", "5"]) == 1
+    assert labelsheet.main(["--set", a_set(data_dir, False), "--count", "300"]) == 1
+    assert "fewer than the 300" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("argv", [
+    ["--set", "abcdefabcdef", "--comments", "x.csv"], ["--set", "abcdefabcdef", "--real"],
+    ["--set", "abcdefabcdef", "--synthetic"], ["--comments", "x.csv"], [],
+])
+def test_set_cannot_be_mixed_with_the_other_options_and_something_must_be_given(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        labelsheet.main(argv)

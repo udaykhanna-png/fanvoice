@@ -10,6 +10,9 @@ It never overwrites a sheet that exists (a labeller may already have started), n
 text, and never reads the hand labels. The finished labels are merged into data/labels.csv later.
 
 Run: .venv/bin/python -m backend.labelsheet --comments sample_synth.csv --synthetic
+     .venv/bin/python -m backend.labelsheet --set <id> --count 150     (a set added through the page;
+     the sheets go into that set's own folder, data/uploads/<id>/labelling/, and the set says whether
+     its comments are real or synthetic)
 """
 
 import argparse
@@ -21,7 +24,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from backend import collector
+from backend import collector, datasets
 from backend.groups import GROUPS
 
 SEED: int = 42
@@ -126,18 +129,31 @@ def make_sheets(comments: pd.DataFrame, out_dir: Path, *, synthetic: bool,
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m backend.labelsheet", description=__doc__.split("\n")[0])
-    parser.add_argument("--comments", required=True, help="comments file name inside data/")
-    group = parser.add_mutually_exclusive_group(required=True)
+    parser.add_argument("--comments", help="comments file name inside data/")
+    group = parser.add_mutually_exclusive_group()
     group.add_argument("--synthetic", action="store_true", help="the comments are made up")
     group.add_argument("--real", action="store_true", help="the comments are real")
+    parser.add_argument("--set", dest="set_id", help="a comment set added through the page (its id)")
     parser.add_argument("--count", type=int, default=DEFAULT_COUNT)
     args = parser.parse_args(argv)
+    if args.set_id:
+        if args.comments or args.synthetic or args.real:
+            parser.error("--set already says which comments and whether they are real or synthetic. "
+                         "Do not combine it with --comments, --synthetic or --real.")
+    elif not args.comments or not (args.synthetic or args.real):
+        parser.error("give --comments with --synthetic or --real, or give --set.")
 
+    data_dir = collector.DATA_DIR
     try:
-        data_dir = collector.DATA_DIR
-        comments = collector.load_comments(data_dir / args.comments, data_dir)
-        paths = make_sheets(comments, data_dir / OUT_DIR_NAME, synthetic=args.synthetic, count=args.count)
-    except (collector.CollectorError, LabelSheetError) as error:
+        if args.set_id:
+            info = datasets.get_dataset(data_dir, args.set_id)
+            comments = collector.load_comments(data_dir / datasets.comments_file(info.id), data_dir)
+            out_dir, synthetic = datasets.labelling_dir(data_dir, info.id), info.synthetic
+        else:
+            comments = collector.load_comments(data_dir / args.comments, data_dir)
+            out_dir, synthetic = data_dir / OUT_DIR_NAME, args.synthetic
+        paths = make_sheets(comments, out_dir, synthetic=synthetic, count=args.count)
+    except (collector.CollectorError, LabelSheetError, datasets.DatasetError) as error:
         print(f"Error: {error}")
         return 1
     for path in paths:

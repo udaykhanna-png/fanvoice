@@ -111,8 +111,18 @@ SCORE_UNAVAILABLE: str = (
     "data/ and set FANVOICE_LABELS_FILE to its name. No numbers are shown rather than made-up ones."
 )
 SCORE_FOR_ADDED_SET: str = (
-    "Scores are only shown for the demo comments, which have hand labels. Comments you add are not scored, "
-    "because nobody has labelled them. No numbers are shown rather than made-up ones."
+    "This set has no hand labels yet, so it cannot be scored. To make some, run "
+    "'.venv/bin/python -m backend.labelsheet --set {id} --count 150' (use a smaller number for a small set) "
+    "to get two blank label sheets, have two people label them separately, then merge them with "
+    "'.venv/bin/python -m backend.labelmerge merge --set {id} --a A_done.xlsx --b B_done.xlsx'. "
+    "No numbers are shown rather than made-up ones."
+)
+SCORE_NOTE_SYNTHETIC: str = (
+    "Every model is scored on the same labelled comments. Not real-world accuracy if the data is synthetic."
+)
+SCORE_NOTE_ADDED_SET: str = (
+    "Every model is scored on the same hand-labelled comments from this set. The two classical models are "
+    "not scored here: they have no predictions for this set."
 )
 SCORE_FILE_MISSING: str = (
     "Scores are not available yet: the hand labels file named in FANVOICE_LABELS_FILE was not "
@@ -140,6 +150,7 @@ class Settings(BaseModel):
     data_dir: Path = collector.DATA_DIR
     comments_file: str = DEFAULT_COMMENTS_FILE
     results_file: str = RESULTS_FILE
+    oof_file: str = OOF_FILE
     labels_file: str | None = None
     synthetic: bool = True
     sort_workers: int = Field(default=1, ge=1, le=sorter.MAX_WORKERS)
@@ -185,7 +196,7 @@ class Settings(BaseModel):
 
     @property
     def oof_path(self) -> Path:
-        return self.data_dir / OOF_FILE
+        return self.data_dir / self.oof_file
 
     @property
     def labels_path(self) -> Path | None:
@@ -559,9 +570,11 @@ def _active(hub: Hub) -> Settings:
     except datasets.DatasetError:
         hub.active_id = datasets.DEMO_ID          # the set was removed by hand: back to the demo
         return settings
+    has_labels = (settings.data_dir / datasets.labels_file(info.id)).is_file()
     return settings.model_copy(update={
         "comments_file": datasets.comments_file(info.id), "results_file": datasets.results_file(info.id),
-        "labels_file": None, "synthetic": info.synthetic,
+        "labels_file": datasets.labels_file(info.id) if has_labels else None,
+        "oof_file": datasets.oof_file(info.id), "synthetic": info.synthetic,
     })
 
 
@@ -992,10 +1005,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """
         hub = _hub(request)
         cfg = _active(hub)
-        if hub.active_id != datasets.DEMO_ID:
-            return ScoreResponse(message=SCORE_FOR_ADDED_SET, **_label(cfg))
+        added = hub.active_id != datasets.DEMO_ID
         labels_path = cfg.labels_path
         if labels_path is None:
+            if added:
+                return ScoreResponse(message=SCORE_FOR_ADDED_SET.format(id=hub.active_id), **_label(cfg))
             return ScoreResponse(**_label(cfg))
         if not labels_path.is_file():
             return ScoreResponse(message=SCORE_FILE_MISSING, **_label(cfg))
@@ -1012,8 +1026,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ApiError(422, "score_failed", _safe(err, cfg.data_dir)) from None
         return ScoreResponse(
             available=True,
-            message="Every model is scored on the same labelled comments. Not real-world accuracy "
-                    "if the data is synthetic.",
+            message=SCORE_NOTE_ADDED_SET if added else SCORE_NOTE_SYNTHETIC,
             n_labelled=result.n_labelled, n_scored=result.n_scored,
             scores=_rows(result.summary),
             per_group=_rows(result.per_group),

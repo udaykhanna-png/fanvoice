@@ -32,6 +32,7 @@ UPLOADS_DIR_NAME: str = "uploads"
 DEMO_ID: str = "demo"
 ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 META_NAME, COMMENTS_NAME, RESULTS_NAME = "meta.json", "comments.csv", "results.csv"
+LABELS_NAME, OOF_NAME, LABELLING_NAME = "labels.csv", "oof_predictions.csv", "labelling"
 
 MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
 MAX_UNPACKED_BYTES: int = 100 * 1024 * 1024      # an .xlsx is a zip; refuse one that unpacks to far more
@@ -94,6 +95,21 @@ def comments_file(dataset_id: str) -> str:
 
 def results_file(dataset_id: str) -> str:
     return f"{UPLOADS_DIR_NAME}/{dataset_id}/{RESULTS_NAME}"
+
+
+def labels_file(dataset_id: str) -> str:
+    """The frozen hand labels of an added set, relative to data/. It exists only after the labels are merged."""
+    return f"{UPLOADS_DIR_NAME}/{dataset_id}/{LABELS_NAME}"
+
+
+def oof_file(dataset_id: str) -> str:
+    """Where out-of-fold predictions for this set would be. Nothing writes it yet, so classical models are not scored."""
+    return f"{UPLOADS_DIR_NAME}/{dataset_id}/{OOF_NAME}"
+
+
+def labelling_dir(data_dir: Path, dataset_id: str) -> Path:
+    """The folder for this set's label sheets, draft merge and disagreements (inside the set's own folder)."""
+    return _folder(data_dir, dataset_id) / LABELLING_NAME
 
 
 def clean_name(raw: str | None) -> str:

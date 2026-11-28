@@ -1371,12 +1371,14 @@ def test_results_for_an_added_set_count_only_its_own_comments(client, data_dir, 
     assert client.get("/results").status_code == 404            # the demo has no results in this test folder
 
 
-def test_scores_are_not_offered_for_an_added_set(data_dir, sort_model):
-    write_labels_file(data_dir)
+def test_an_added_set_without_labels_says_how_to_make_them(data_dir, sort_model):
+    write_labels_file(data_dir)                      # the demo has labels; the added set does not
     client = score_client(data_dir)
-    added_id(upload(client))
+    set_id = added_id(upload(client))
     body = client.get("/score").json()
-    assert body["available"] is False and body["scores"] is None and "demo comments" in body["message"]
+    assert body["available"] is False and body["scores"] is None
+    assert f"backend.labelsheet --set {set_id}" in body["message"] and f"backend.labelmerge merge --set {set_id}" in body["message"]
+    assert "not made-up" not in body["message"] and "No numbers are shown" in body["message"]
 
 
 def test_the_labelled_pick_does_not_work_on_an_added_set(data_dir, sort_model):
@@ -1539,3 +1541,120 @@ def test_when_no_topic_is_shared_the_page_is_told_why(client, data_dir, sort_mod
     sort_and_wait(client, {"model": E4B})
     body = client.get("/results").json()
     assert body["top_requests"] == [] and body["topics_note"] == main.NO_TOPICS_NOTE
+
+
+# --- Scoring a set you added, against its own hand labels -------------------------------------------------------
+
+def set_dir(data_dir: Path, set_id: str) -> Path:
+    return data_dir / "uploads" / set_id
+
+
+def write_set_results(data_dir: Path, set_id: str, rows: list[tuple[str, str, str]]) -> None:
+    pd.DataFrame([(cid, group, False, model) for cid, group, model in rows],
+                 columns=["comment_id", "group", "is_mixed_language", "model"]).to_csv(set_dir(data_dir, set_id) / "results.csv", index=False)
+
+
+def write_set_labels(data_dir: Path, set_id: str, labels: dict[str, str], extra: dict | None = None) -> Path:
+    path = set_dir(data_dir, set_id) / "labels.csv"
+    frame = pd.DataFrame({"comment_id": list(labels), "label_a": list(labels.values()),
+                          "label_b": list(labels.values()), "label": list(labels.values())})
+    for name, value in (extra or {}).items():
+        frame[name] = value
+    frame.to_csv(path, index=False)
+    return path
+
+
+SET_LABELS = {"u1": "content request", "u2": "complaint", "u3": "praise"}
+
+
+def labelled_set(client, data_dir: Path, synthetic: str = "false") -> str:
+    set_id = added_id(upload(client, synthetic=synthetic))
+    write_set_labels(data_dir, set_id, SET_LABELS)
+    write_set_results(data_dir, set_id, [("u1", "content request", E4B), ("u2", "praise", E4B), ("u3", "praise", E4B),
+                                         ("u1", "content request", E2B), ("u2", "complaint", E2B), ("u3", "praise", E2B)])
+    return set_id
+
+
+def test_an_added_set_is_scored_against_its_own_labels_by_hand(data_dir):
+    write_labels_file(data_dir)                                   # the demo's ten labels must not be used
+    client = score_client(data_dir)
+    labelled_set(client, data_dir)
+    body = client.get("/score").json()
+    assert body["available"] is True and body["n_labelled"] == 3 and body["n_scored"] == 3
+    by_model = {row["model"]: row for row in body["scores"]}
+    assert by_model[E4B]["accuracy"] == pytest.approx(2 / 3) and by_model[E2B]["accuracy"] == 1.0
+    assert by_model[E4B]["n_scored"] == 3
+    assert any(name.startswith("majority baseline") for name in by_model)
+    assert body["human"]["n"] == 3 and body["human"]["kappa"] == 1.0
+    matrix = next(t for t in body["confusion"] if t["model"] == E4B)["rows"]
+    assert matrix[GROUPS.index("complaint")][GROUPS.index("praise")] == 1 and sum(map(sum, matrix)) == 3
+
+
+def test_the_classical_models_are_not_scored_for_an_added_set_and_the_demos_predictions_are_not_used(data_dir):
+    write_labels_file(data_dir)
+    # The demo has out-of-fold predictions for logreg on ids that the set also uses: they must be ignored.
+    write_oof(data_dir, data_dir / "my_labels.csv", groups={"u1": "praise", "u2": "praise", "u3": "praise"})
+    client = score_client(data_dir)
+    labelled_set(client, data_dir)
+    body = client.get("/score").json()
+    assert {row["model"] for row in body["scores"]} & {"logreg", "xgboost"} == set()
+    assert set(body["not_scored"]) == {"logreg", "xgboost"}
+    assert body["message"].startswith("Every model is scored on the same hand-labelled comments from this set")
+
+
+def test_a_real_set_is_not_called_synthetic_and_a_made_up_set_is(data_dir):
+    client = score_client(data_dir)
+    labelled_set(client, data_dir, synthetic="false")
+    real = client.get("/score").json()
+    assert real["synthetic"] is False and real["banner"] is None and "synthetic" not in real["message"].lower()
+    labelled_set(client, data_dir, synthetic="true")
+    made_up = client.get("/score").json()
+    assert made_up["synthetic"] is True and made_up["banner"] == SYNTHETIC_BANNER
+
+
+def test_the_demo_and_an_added_set_never_share_labels_or_scores(data_dir):
+    write_labels_file(data_dir)
+    write_results(data_dir, full_results(E4B))
+    client = score_client(data_dir)
+    set_id = labelled_set(client, data_dir)
+    assert client.get("/score").json()["n_labelled"] == 3
+    client.post("/datasets/demo/activate")
+    demo = client.get("/score").json()
+    assert demo["n_labelled"] == 10 and demo["synthetic"] is True
+    client.post(f"/datasets/{set_id}/activate")
+    assert client.get("/score").json()["n_labelled"] == 3
+
+
+def test_the_labelled_pick_works_on_a_set_that_has_labels(data_dir, sort_model):
+    client = score_client(data_dir)
+    set_id = added_id(upload(client))
+    write_set_labels(data_dir, set_id, {"u1": "content request", "u3": "praise"})
+    status = sort_and_wait(client, {"model": E4B, "pick": "labelled"})
+    assert status["total"] == 2
+    assert pd.read_csv(set_dir(data_dir, set_id) / "results.csv", dtype=str)["comment_id"].tolist() == ["u1", "u3"]
+    assert client.get("/status").json()["labels_file_set"] is True
+
+
+def test_the_demos_labels_file_is_not_the_labelled_pick_of_an_added_set(data_dir, sort_model):
+    write_labels_file(data_dir)
+    client = score_client(data_dir)
+    added_id(upload(client))
+    assert_error(client.post("/sort", json={"pick": "labelled"}), 422, "no_labels")
+    assert client.get("/status").json()["labels_file_set"] is False
+
+
+def test_the_answer_key_is_still_refused_as_a_sets_labels(data_dir):
+    client = score_client(data_dir)
+    set_id = added_id(upload(client))
+    write_set_labels(data_dir, set_id, SET_LABELS, extra={"intended_group": "praise"})
+    write_set_results(data_dir, set_id, [("u1", "praise", E4B)])
+    assert_error(client.get("/score"), 422, "score_failed")
+
+
+def test_deleting_a_set_removes_its_labels_too(data_dir):
+    client = score_client(data_dir)
+    set_id = labelled_set(client, data_dir)
+    path = set_dir(data_dir, set_id) / "labels.csv"
+    path.chmod(0o444)                                             # frozen labels are read-only
+    client.delete(f"/datasets/{set_id}")
+    assert not set_dir(data_dir, set_id).exists()
