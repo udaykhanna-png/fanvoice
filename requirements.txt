@@ -1,7 +1,7 @@
 # Python 3.14.5
 # Direct dependencies only, pinned to the versions actually installed.
 # Approved but not yet installed (added when their file is built):
-# pydantic, fastapi, xgboost
+# pydantic, fastapi
 httpx==0.29.0  # installed with ollama; backend/ai.py imports it to catch timeouts
 joblib==1.6.0  # comes with scikit-learn; train.py and predict.py will use it to save and load models
 numpy==2.5.5
@@ -11,3 +11,4 @@ pandas==3.1.1
 pytest==9.2.0
 python-dotenv==1.2.4
 scikit-learn==1.9.1  # backend/ml/; also installs scipy==1.18.1, threadpoolctl==3.8.0, narwhals==2.29.0, cloudpickle==3.1.3
+xgboost==3.4.1  # backend/ml/train.py (Apache-2.0). macOS needs the OpenMP library libomp (e.g. brew install libomp), or "import xgboost" fails
