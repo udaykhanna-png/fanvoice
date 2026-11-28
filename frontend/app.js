@@ -880,6 +880,12 @@
     const chosen = document.querySelector('input[name="realness"]:checked');
     const hasText = $("#paste-box").value.trim().length > 0;
     document.getElementById("add-button").disabled = busyAdd || !chosen || !(pickedFile || hasText);
+    // Say why the button is off, so it never just looks broken.
+    let hint = "";
+    if (!chosen && !(pickedFile || hasText)) hint = "Choose real or made-up, then drop a file or paste comments.";
+    else if (!chosen) hint = "Choose whether these comments are real or made-up.";
+    else if (!(pickedFile || hasText)) hint = "Drop a file or paste some comments.";
+    document.getElementById("add-hint").textContent = hint;
   }
 
   function pickFile(file) {
@@ -1041,6 +1047,7 @@
     document.getElementById("sort-button").addEventListener("click", startSort);
     document.getElementById("report-button").addEventListener("click", writeReport);
     wireAdding();
+    addReady();
     showState("report", "", "Click “Write the brief” to turn the counted numbers into a short report.");
     refreshAll();
   }

@@ -169,7 +169,7 @@ details.more { margin-top: 12px; }
 summary { cursor: pointer; color: var(--accent); }
 
 /* Brief */
-.actions { margin: 12px 0; }
+.actions { margin: 12px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .brief { margin-top: 10px; }
 .brief:empty { display: none; }
 .brief .paper { padding: 22px 24px; background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--radius); }

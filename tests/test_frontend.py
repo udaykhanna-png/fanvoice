@@ -263,3 +263,8 @@ def test_the_page_shows_where_the_topics_came_from() -> None:
 def test_a_chart_is_stopped_before_it_is_destroyed_and_not_animated_again() -> None:
     body = JS[JS.index("function drawChart"):JS.index("const centerText")]
     assert body.index(".stop()") < body.index(".destroy()") and "animation: false" in body
+
+
+def test_the_page_says_why_the_add_button_is_off() -> None:
+    assert 'id="add-hint"' in HTML and "Choose real or made-up" in HTML
+    assert "Drop a file or paste some comments." in JS and "Choose whether these comments are real or made-up." in JS
