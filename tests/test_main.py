@@ -1,0 +1,928 @@
+"""Tests for backend/main.py. Nothing here calls the real model, Ollama or the network, reads the
+real data/ folder or writes outside tmp_path. The model is always a fake: sorter.ask_model and
+report.ask_model are replaced, and building an Ollama client fails the test.
+
+The comments are fictional. Each has a marker word (quokka, narwhal ...) so a leak is easy to spot.
+The hand-made table, worked out by hand:
+
+    id   video  date        group            likes  text
+    c1   v1     2026-08-03  praise            10    Quokka tutorial was wonderful
+    c2   v1     2026-08-04  praise             5    Bhai ekdum zabardast kaam yaar   (mixed language)
+    c3   v1     2026-08-10  content request    7    Please make a rust series, narwhal style
+    c9   v1     2026-08-12  other              0    Watching this at midnight, ibex
+    c10  v1     2026-08-13  suggestion         1    Add chapters please, heron
+    c4   v2     2026-09-07  complaint          1    The audio was awful in the pelican section
+    c5   v2     2026-09-08  content request    4    Could you cover excel pivot tables next, marmot?
+    c6   v2     2026-09-09  complaint          3    Intro was far too long, walrus
+    c7   v2     2026-09-10  question           2    Which microphone is that, lemur?
+    c8   v2     2026-09-11  spam               0    Win free stuff at http://spam.example/walrus-prizes
+
+10 comments. praise 2 (20.0%), question 1, content request 2 (20.0%), complaint 2 (20.0%),
+suggestion 1, spam 1, other 1 (10.0% each). One praise comment is mixed language.
+Top requests (synthetic keywords): rust 1 comment 7 likes, then excel 1 comment 4 likes.
+Video v2: 5 comments, 2 complaints, 40.0%. Video v1: 5 comments, 0 complaints, 0.0%.
+By month: 2026-08-01 holds 5 comments, 2026-09-01 holds 5.
+"""
+
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import ai, collector, main, report, sorter
+from backend.groups import GROUPS
+from backend.synth import SYNTHETIC_BANNER
+
+HOST = "http://127.0.0.1"
+FRONTEND = "http://127.0.0.1:8080"
+E4B, E2B = "gemma4:e4b", "gemma4:e2b"
+
+# id, video, title, date, text, likes, username (the username column must never come back)
+COMMENTS = [
+    ("c1", "v1", "Studio Tour", "2026-08-03T10:00:00Z", "Quokka tutorial was wonderful", 10, "RealPerson_Zed"),
+    ("c2", "v1", "Studio Tour", "2026-08-04T10:00:00Z", "Bhai ekdum zabardast kaam yaar", 5, "RealPerson_Yan"),
+    ("c3", "v1", "Studio Tour", "2026-08-10T10:00:00Z", "Please make a rust series, narwhal style", 7, "RealPerson_Xia"),
+    ("c4", "v2", "Audio Tests", "2026-09-07T10:00:00Z", "The audio was awful in the pelican section", 1, "RealPerson_Wes"),
+    ("c5", "v2", "Audio Tests", "2026-09-08T10:00:00Z", "Could you cover excel pivot tables next, marmot?", 4, "RealPerson_Vic"),
+    ("c6", "v2", "Audio Tests", "2026-09-09T10:00:00Z", "Intro was far too long, walrus", 3, "RealPerson_Uma"),
+    ("c7", "v2", "Audio Tests", "2026-09-10T10:00:00Z", "Which microphone is that, lemur?", 2, "RealPerson_Tom"),
+    ("c8", "v2", "Audio Tests", "2026-09-11T10:00:00Z", "Win free stuff at http://spam.example/walrus-prizes", 0, "RealPerson_Sue"),
+    ("c9", "v1", "Studio Tour", "2026-08-12T10:00:00Z", "Watching this at midnight, ibex", 0, "RealPerson_Ray"),
+    ("c10", "v1", "Studio Tour", "2026-08-13T10:00:00Z", "Add chapters please, heron", 1, "RealPerson_Pat"),
+]
+GROUP_OF = {
+    "c1": "praise", "c2": "praise", "c3": "content request", "c4": "complaint", "c5": "content request",
+    "c6": "complaint", "c7": "question", "c8": "spam", "c9": "other", "c10": "suggestion",
+}
+COMMENT_TEXTS = [row[4] for row in COMMENTS]
+USERNAMES = [row[6] for row in COMMENTS]
+SECRET = "SECRETTEXT"
+
+
+# --- Fixtures ---------------------------------------------------------------------------------
+
+class FakeModel:
+    """Stands in for ask_model. Records calls; can fail, or wait on a gate to act like a slow model."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.reply = "praise"
+        self.error: BaseException | None = None
+        self.gate: threading.Event | None = None
+        self.gate_on_call: int = 1          # the call number (1, 2, ...) that waits on the gate
+        self.entered = threading.Event()    # set when a call reaches the gate
+
+    def __call__(self, prompt: str, model: str | None = None) -> str:
+        self.calls.append(model or "")
+        if self.error is not None:
+            raise self.error
+        if self.gate is not None and len(self.calls) >= self.gate_on_call:
+            self.entered.set()
+            self.gate.wait(timeout=10)
+        return self.reply
+
+
+def write_comments(data_dir: Path, name: str = "comments.csv") -> None:
+    frame = pd.DataFrame(COMMENTS, columns=[
+        "comment_id", "video_id", "video_title", "published_at", "text", "like_count", "username",
+    ])
+    frame.to_csv(data_dir / name, index=False)
+
+
+def write_results(data_dir: Path, rows: list[tuple[str, str, str]]) -> Path:
+    """rows: (comment_id, group, model)."""
+    path = data_dir / "results.csv"
+    pd.DataFrame(
+        [(cid, group, False, model) for cid, group, model in rows],
+        columns=["comment_id", "group", "is_mixed_language", "model"],
+    ).to_csv(path, index=False)
+    return path
+
+
+def full_results(model: str = E4B) -> list[tuple[str, str, str]]:
+    return [(cid, group, model) for cid, group in GROUP_OF.items()]
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    """No real model, no network, one fixed model setting."""
+    monkeypatch.setenv(ai.MODEL_ENV_VAR, E4B)
+
+    def no_client(*args, **kwargs):
+        raise AssertionError("a test tried to build a real Ollama client")
+
+    monkeypatch.setattr(ai.ollama, "Client", no_client)
+
+
+@pytest.fixture
+def data_dir(tmp_path):
+    folder = tmp_path / "data"
+    folder.mkdir()
+    write_comments(folder)
+    return folder
+
+
+@pytest.fixture
+def settings(data_dir):
+    return main.Settings(data_dir=data_dir, comments_file="comments.csv")
+
+
+@pytest.fixture
+def app(settings):
+    return main.create_app(settings)
+
+
+@pytest.fixture
+def client(app):
+    return TestClient(app, base_url=HOST, raise_server_exceptions=False)
+
+
+@pytest.fixture
+def sorted_data(data_dir):
+    """The ten comments, already sorted by gemma4:e4b."""
+    write_results(data_dir, full_results())
+    return data_dir
+
+
+@pytest.fixture
+def sort_model(monkeypatch):
+    fake = FakeModel()
+    monkeypatch.setattr(sorter, "ask_model", fake)
+    yield fake
+    if fake.gate is not None:
+        fake.gate.set()
+
+
+@pytest.fixture
+def report_model(monkeypatch):
+    fake = FakeModel()
+    fake.reply = (
+        "What your audience wants next\n- Rust is the top request: 1 comments and 7 likes.\n"
+        "Complaints\n- Video v2 has 2 complaints, 40.0% of its comments.\n"
+        "Questions people keep asking\n- 1 question was sorted as a question."
+    )
+    monkeypatch.setattr(report, "ask_model", fake)
+    yield fake
+    if fake.gate is not None:
+        fake.gate.set()
+
+
+def wait_for(check, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting")
+
+
+def wait_sort_finished(client: TestClient) -> dict:
+    wait_for(lambda: client.get("/sort/status").json()["state"] != "running")
+    return client.get("/sort/status").json()
+
+
+def assert_error(response, status: int, code: str) -> dict:
+    assert response.status_code == status, response.text
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == code
+    assert isinstance(body["error"]["message"], str) and body["error"]["message"]
+    return body["error"]
+
+
+# --- GET /results: shape and numbers ------------------------------------------------------------
+
+def test_results_shape_and_hand_counts(client, sorted_data):
+    response = client.get("/results")
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {
+        "synthetic", "banner", "model", "period", "top_n", "sort_state", "group_counts",
+        "top_requests", "complaints_per_video", "most_complained", "trend", "topic_trend", "coverage",
+    }
+    assert (body["model"], body["period"], body["top_n"], body["sort_state"]) == (E4B, "W", 5, "idle")
+
+    groups = {row["group"]: row for row in body["group_counts"]}
+    assert [row["group"] for row in body["group_counts"]] == GROUPS
+    assert {g: r["count"] for g, r in groups.items()} == {
+        "praise": 2, "question": 1, "content request": 2, "complaint": 2,
+        "suggestion": 1, "spam": 1, "other": 1,
+    }
+    assert groups["praise"]["share_pct"] == 20.0 and groups["other"]["share_pct"] == 10.0
+    assert groups["praise"]["mixed"] == 1 and groups["praise"]["not_mixed"] == 1
+
+    assert body["top_requests"] == [
+        {"rank": 1, "topic": "rust", "comments": 1, "likes": 7, "mixed": 0},
+        {"rank": 2, "topic": "excel", "comments": 1, "likes": 4, "mixed": 0},
+    ]
+    assert body["complaints_per_video"] == [
+        {"video_id": "v2", "video_title": "Audio Tests", "comments": 5, "complaints": 2, "complaint_pct": 40.0},
+        {"video_id": "v1", "video_title": "Studio Tour", "comments": 5, "complaints": 0, "complaint_pct": 0.0},
+    ]
+    assert body["most_complained"][0]["video_id"] == "v2"
+    counted = {row["item"]: row["count"] for row in body["coverage"]}
+    assert counted["counted"] == 10 and counted["not_sorted"] == 0
+
+
+def test_results_by_month_has_plain_numbers(client, sorted_data):
+    body = client.get("/results", params={"period": "M", "top_n": 1}).json()
+    assert body["period"] == "M" and body["top_n"] == 1
+    assert [(row["period_start"], row["total"]) for row in body["trend"]] == [
+        ("2026-08-01", 5), ("2026-09-01", 5),
+    ]
+    assert all(isinstance(v, (int, str)) for row in body["trend"] for v in row.values())
+    assert [row["topic"] for row in body["top_requests"]] == ["rust"]
+
+
+def test_results_for_another_model_only_counts_that_model(client, sorted_data):
+    write_results(sorted_data, full_results() + [("c1", "spam", E2B)])
+    body = client.get("/results", params={"model": E2B}).json()
+    counts = {row["group"]: row["count"] for row in body["group_counts"]}
+    assert counts["spam"] == 1 and sum(counts.values()) == 1
+    assert body["coverage"][-1]["count"] >= 0
+
+
+def test_results_default_model_follows_the_setting(client, sorted_data, monkeypatch):
+    write_results(sorted_data, full_results(E2B))
+    monkeypatch.setenv(ai.MODEL_ENV_VAR, E2B)
+    assert client.get("/results").json()["model"] == E2B
+
+
+def test_synthetic_flag_and_banner_by_default(client, sorted_data):
+    body = client.get("/results").json()
+    assert body["synthetic"] is True and body["banner"] == SYNTHETIC_BANNER
+    assert client.get("/sort/status").json()["banner"] == SYNTHETIC_BANNER
+
+
+def test_real_data_has_no_banner_and_unmatched_requests_are_counted(sorted_data, monkeypatch):
+    monkeypatch.setattr(main.counts, "TOPIC_KEYWORDS", {})
+    real = TestClient(
+        main.create_app(main.Settings(data_dir=sorted_data, comments_file="comments.csv", synthetic=False)),
+        base_url=HOST,
+    )
+    body = real.get("/results").json()
+    assert body["synthetic"] is False and body["banner"] is None
+    assert body["top_requests"] == []
+    assert {r["item"]: r["count"] for r in body["coverage"]}["unmatched_requests"] == 2
+
+
+def test_results_when_no_result_matches_the_file_is_all_zeros(client, data_dir):
+    write_results(data_dir, [("zz1", "praise", E4B)])
+    body = client.get("/results").json()
+    assert sum(row["count"] for row in body["group_counts"]) == 0
+    assert {r["item"]: r["count"] for r in body["coverage"]}["results_not_in_comments"] == 1
+
+
+# --- GET /results: bad requests and bad data ----------------------------------------------------
+
+@pytest.mark.parametrize("params", [
+    {"period": "X"}, {"top_n": "0"}, {"top_n": "51"}, {"top_n": "abc"}, {"bogus": "1"},
+    {"model": "gpt-4"}, {"model": ""},
+])
+def test_results_rejects_bad_query(client, sorted_data, params):
+    error = assert_error(client.get("/results", params=params), 422, "invalid_request")
+    assert "details" in error
+
+
+def test_bad_query_message_names_the_choices_and_does_not_echo_input(client, sorted_data):
+    error = assert_error(client.get("/results", params={"model": f"{SECRET}-model"}), 422, "invalid_request")
+    assert E4B in error["message"] and E2B in error["message"]
+    assert SECRET not in str(error)
+
+
+def test_results_no_results_file(client):
+    error = assert_error(client.get("/results"), 404, "no_results")
+    assert "POST /sort" in error["message"]
+
+
+def test_results_model_without_rows(client, sorted_data):
+    error = assert_error(client.get("/results", params={"model": E2B}), 404, "no_results")
+    assert E4B in error["message"] and "POST /sort" in error["message"]
+
+
+def test_results_ml_model_without_rows_has_no_sort_hint(client, sorted_data):
+    error = assert_error(client.get("/results", params={"model": "logreg"}), 404, "no_results")
+    assert "POST /sort" not in error["message"]
+
+
+def test_results_missing_comments_file(sorted_data):
+    lonely = TestClient(main.create_app(main.Settings(data_dir=sorted_data, comments_file="missing.csv")),
+                        base_url=HOST)
+    error = assert_error(lonely.get("/results"), 404, "no_data_file")
+    assert "missing.csv" in error["message"] and str(sorted_data) not in error["message"]
+
+
+def test_results_file_with_a_made_up_group(client, data_dir):
+    write_results(data_dir, [("c1", "banana", E4B)])
+    assert_error(client.get("/results"), 500, "data_error")
+
+
+def test_results_file_missing_a_column(client, data_dir):
+    pd.DataFrame({"comment_id": ["c1"], "model": [E4B]}).to_csv(data_dir / "results.csv", index=False)
+    error = assert_error(client.get("/results"), 500, "data_error")
+    assert "group" in error["message"]
+
+
+def test_results_file_empty(client, data_dir):
+    (data_dir / "results.csv").write_text("")
+    assert_error(client.get("/results"), 500, "data_error")
+
+
+def test_comments_file_without_a_text_column(data_dir):
+    pd.DataFrame({"comment_id": ["c1"], "likes": [1]}).to_csv(data_dir / "comments.csv", index=False)
+    write_results(data_dir, full_results())
+    app = main.create_app(main.Settings(data_dir=data_dir, comments_file="comments.csv"))
+    error = assert_error(TestClient(app, base_url=HOST).get("/results"), 500, "data_error")
+    assert "comments.csv" in error["message"] and str(data_dir) not in error["message"]
+
+
+def test_results_retries_when_the_file_is_half_written(client, sorted_data, monkeypatch):
+    real = main.counts.load_results
+    calls = []
+
+    def flaky(path):
+        calls.append(1)
+        if len(calls) == 1:
+            raise pd.errors.ParserError("half a row")
+        return real(path)
+
+    monkeypatch.setattr(main.counts, "load_results", flaky)
+    monkeypatch.setattr(main, "RESULTS_RETRY_SECONDS", 0)
+    assert client.get("/results").status_code == 200 and len(calls) == 2
+
+
+def test_results_busy_when_the_file_stays_half_written(client, sorted_data, monkeypatch):
+    def broken(path):
+        raise pd.errors.ParserError("half a row")
+
+    monkeypatch.setattr(main.counts, "load_results", broken)
+    monkeypatch.setattr(main, "RESULTS_RETRY_SECONDS", 0)
+    assert_error(client.get("/results"), 409, "results_busy")
+
+
+# --- POST /sort ---------------------------------------------------------------------------------
+
+def test_sort_runs_in_the_background_and_saves_results(client, data_dir, sort_model):
+    response = client.post("/sort", json={"model": E2B})
+    assert response.status_code == 202
+    started = response.json()
+    assert started["state"] in {"running", "done"} and started["model"] == E2B and started["total"] == 10
+
+    final = wait_sort_finished(client)
+    assert final["state"] == "done" and final["processed"] == final["total"] == 10
+    saved = pd.read_csv(data_dir / "results.csv")
+    assert set(saved["model"]) == {E2B} and len(saved) == 10
+    assert len(sort_model.calls) == 10 and set(sort_model.calls) == {E2B}
+
+    body = client.get("/results", params={"model": E2B}).json()
+    assert body["group_counts"][0] == {"group": "praise", "count": 10, "mixed": 1, "not_mixed": 9, "share_pct": 100.0}
+
+
+def test_sorting_again_does_not_ask_the_model_again(client, data_dir, sort_model):
+    client.post("/sort", json={"model": E2B})
+    wait_sort_finished(client)
+    first = len(sort_model.calls)
+    client.post("/sort", json={"model": E2B})
+    assert wait_sort_finished(client)["state"] == "done"
+    assert len(sort_model.calls) == first
+
+
+def test_sort_with_no_body_uses_the_model_setting(client, sorted_data, sort_model):
+    response = client.post("/sort")
+    assert response.status_code == 202 and response.json()["model"] == E4B
+    assert wait_sort_finished(client)["state"] == "done"
+    assert sort_model.calls == []          # every comment was already sorted by e4b
+
+
+def test_sort_limit_sorts_only_the_first_comments(client, data_dir, sort_model):
+    assert client.post("/sort", json={"model": E2B, "limit": 3}).json()["total"] == 3
+    assert wait_sort_finished(client)["processed"] == 3
+    assert len(sort_model.calls) == 3
+
+
+@pytest.mark.parametrize("body", [
+    {"model": "gpt-4"}, {"limit": 0}, {"limit": 20_001}, {"limit": "many"}, {"extra": 1}, {"model": "logreg"},
+])
+def test_sort_rejects_bad_bodies(client, data_dir, sort_model, body):
+    assert_error(client.post("/sort", json=body), 422, "invalid_request")
+    assert client.get("/sort/status").json()["state"] == "idle"
+    assert sort_model.calls == []
+
+
+def test_sort_rejects_text_that_is_not_json(client, data_dir):
+    response = client.post("/sort", content=b"not json", headers={"Content-Type": "application/json"})
+    assert_error(response, 422, "invalid_request")
+
+
+def test_sort_rejects_a_huge_body(client, data_dir, sort_model):
+    big = b'{"model": "' + b"x" * 5000 + b'"}'
+    assert_error(client.post("/sort", content=big, headers={"Content-Type": "application/json"}), 413, "too_large")
+    assert sort_model.calls == []
+
+
+def test_sort_refuses_too_many_comments_without_a_limit(client, data_dir, sort_model, monkeypatch):
+    monkeypatch.setattr(main, "MAX_COMMENTS_PER_SORT", 5)
+    assert_error(client.post("/sort", json={"model": E2B}), 422, "too_many_comments")
+    assert client.post("/sort", json={"model": E2B, "limit": 4}).status_code == 202
+    wait_sort_finished(client)
+
+
+def test_sort_missing_comments_file_starts_nothing(data_dir, sort_model):
+    app = main.create_app(main.Settings(data_dir=data_dir, comments_file="missing.csv"))
+    lonely = TestClient(app, base_url=HOST)
+    assert_error(lonely.post("/sort", json={}), 404, "no_data_file")
+    assert lonely.get("/sort/status").json()["state"] == "idle"
+    assert not app.state.hub.sort_lock.locked()
+
+
+def test_sort_reports_the_model_being_off_and_can_be_run_again(client, data_dir, sort_model):
+    sort_model.error = ai.AIError("Ollama is not running at http://127.0.0.1:11434. Start it.")
+    assert client.post("/sort", json={"model": E2B}).status_code == 202
+    status = wait_sort_finished(client)
+    assert status["state"] == "failed" and status["error_code"] == "model_unavailable"
+    assert "Ollama is not running" in status["error_message"]
+    assert not (data_dir / "results.csv").exists()          # nothing saved as a made-up group
+
+    sort_model.error = None
+    assert client.post("/sort", json={"model": E2B}).status_code == 202   # the lock was released
+    assert wait_sort_finished(client)["state"] == "done"
+
+
+def test_sort_unexpected_error_is_generic_and_releases_the_lock(client, data_dir, sort_model):
+    sort_model.error = RuntimeError(f"{SECRET} boom")
+    client.post("/sort", json={"model": E2B})
+    status = wait_sort_finished(client)
+    assert status["state"] == "failed" and status["error_code"] == "internal_error"
+    assert SECRET not in str(status)
+    sort_model.error = None
+    assert client.post("/sort", json={"model": E2B}).status_code == 202
+    wait_sort_finished(client)
+
+
+def test_sort_data_error_hides_the_local_folder(client, data_dir, sort_model):
+    write_results(data_dir, [("c1", "banana", E2B)])
+    client.post("/sort", json={"model": E2B})
+    status = wait_sort_finished(client)
+    assert status["state"] == "failed" and status["error_code"] == "data_error"
+    assert str(data_dir) not in status["error_message"] and "banana" not in status["error_message"]
+
+
+def test_slow_model_does_not_block_other_routes(client, sorted_data, sort_model):
+    sort_model.gate = threading.Event()
+    assert client.post("/sort", json={"model": E2B}).status_code == 202
+    assert sort_model.entered.wait(5)
+
+    started = time.monotonic()
+    results = client.get("/results")                      # e4b results exist, so this answers now
+    score = client.get("/score")
+    status = client.get("/sort/status").json()
+    assert results.status_code == 200 and score.status_code == 200
+    assert time.monotonic() - started < 2
+    assert results.json()["sort_state"] == "running"
+    assert status["state"] == "running" and status["model"] == E2B
+
+    second = assert_error(client.post("/sort", json={"model": E2B}), 409, "sort_running")
+    assert second["status"]["state"] == "running"
+
+    sort_model.gate.set()
+    assert wait_sort_finished(client)["state"] == "done"
+
+
+def test_sort_status_shows_progress_by_chunk(client, data_dir, sort_model, monkeypatch):
+    monkeypatch.setattr(main, "SORT_CHUNK_SIZE", 2)
+    sort_model.gate = threading.Event()
+    sort_model.gate_on_call = 3            # the third comment waits, after one chunk of two is done
+    client.post("/sort", json={"model": E2B})
+    assert sort_model.entered.wait(5)
+    status = client.get("/sort/status").json()
+    assert (status["state"], status["processed"], status["total"]) == ("running", 2, 10)
+    sort_model.gate.set()
+    assert wait_sort_finished(client)["processed"] == 10
+
+
+def test_sort_from_another_website_is_refused(client, data_dir, sort_model):
+    error = assert_error(client.post("/sort", json={}, headers={"Origin": "http://evil.example"}),
+                         403, "origin_not_allowed")
+    assert "frontend" in error["message"]
+    assert client.get("/sort/status").json()["state"] == "idle" and sort_model.calls == []
+    assert client.post("/sort", json={"model": E2B}, headers={"Origin": FRONTEND}).status_code == 202
+    wait_sort_finished(client)
+
+
+def test_status_is_idle_before_any_sort(client):
+    assert client.get("/sort/status").json() == {
+        "synthetic": True, "banner": SYNTHETIC_BANNER, "state": "idle", "job_id": None, "model": None,
+        "processed": 0, "total": 0, "error_code": None, "error_message": None,
+    }
+
+
+# --- GET /report --------------------------------------------------------------------------------
+
+def test_report_shape_and_synthetic_label(client, sorted_data, report_model):
+    response = client.get("/report")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {
+        "synthetic", "banner", "text", "model", "writer_model", "sort_state", "sources",
+        "example_ids", "cached", "check_note",
+    }
+    assert body["text"].startswith(SYNTHETIC_BANNER)
+    assert body["synthetic"] is True and body["banner"] == SYNTHETIC_BANNER
+    assert (body["model"], body["writer_model"], body["cached"]) == (E4B, E4B, False)
+    assert body["sources"] and all(set(s) == {"number", "table", "where"} for s in body["sources"])
+    assert "person should read" in body["check_note"]
+    assert set(body["example_ids"]) <= {f"c{i}" for i in range(1, 11)} and body["example_ids"]
+
+
+def test_report_uses_the_chosen_writer_model(client, sorted_data, report_model):
+    body = client.get("/report", params={"writer_model": E2B}).json()
+    assert body["writer_model"] == E2B and report_model.calls == [E2B]
+
+
+def test_report_is_served_from_memory_the_second_time(client, sorted_data, report_model):
+    client.get("/report")
+    again = client.get("/report").json()
+    assert again["cached"] is True and len(report_model.calls) == 1
+    client.get("/report", params={"period": "M"})
+    assert len(report_model.calls) == 2          # other inputs are written afresh
+
+
+def test_report_is_written_again_when_the_results_change(client, sorted_data, report_model):
+    client.get("/report")
+    write_results(sorted_data, full_results() + [("c1", "spam", E2B)])
+    assert client.get("/report").json()["cached"] is False and len(report_model.calls) == 2
+
+
+def test_report_with_a_made_up_number_is_refused(client, sorted_data, report_model):
+    report_model.reply = "What your audience wants next\n- 999 comments asked for rust."
+    error = assert_error(client.get("/report"), 502, "report_numbers_rejected")
+    assert error["bad_numbers"] == ["999"]
+    assert client.get("/sort/status").json()["state"] == "idle"
+
+
+def test_report_does_not_echo_odd_tokens_from_the_model(client, sorted_data, report_model):
+    report_model.reply = "- see user123 and 999"
+    error = assert_error(client.get("/report"), 502, "report_numbers_rejected")
+    assert "user123" not in str(error) and error["bad_numbers"] == ["999"]
+
+
+def test_report_when_the_model_is_off(client, sorted_data, report_model):
+    report_model.error = ai.AIError("Ollama is not running at http://127.0.0.1:11434.")
+    error = assert_error(client.get("/report"), 502, "report_failed")
+    assert "Ollama is not running" in error["message"]
+
+
+def test_report_with_an_empty_reply(client, sorted_data, report_model):
+    report_model.reply = "   "
+    assert_error(client.get("/report"), 502, "report_failed")
+
+
+def test_report_with_a_bad_model_setting(client, sorted_data, report_model, monkeypatch):
+    monkeypatch.setenv(ai.MODEL_ENV_VAR, "gpt-4")
+    assert_error(client.get("/report"), 503, "model_unavailable")
+
+
+def test_report_needs_results(client, data_dir, report_model):
+    assert_error(client.get("/report"), 404, "no_results")
+    write_results(data_dir, [("zz1", "praise", E4B)])
+    assert_error(client.get("/report"), 404, "no_results")
+    assert report_model.calls == []
+
+
+@pytest.mark.parametrize("params", [{"writer_model": "logreg"}, {"top_n": "0"}, {"bogus": "1"}])
+def test_report_rejects_bad_query(client, sorted_data, report_model, params):
+    assert_error(client.get("/report", params=params), 422, "invalid_request")
+
+
+def test_two_reports_at_once_gives_a_clear_status(app, client, sorted_data, report_model):
+    report_model.gate = threading.Event()
+    first: list = []
+    other = TestClient(app, base_url=HOST, raise_server_exceptions=False)
+    worker = threading.Thread(target=lambda: first.append(other.get("/report")))
+    worker.start()
+    try:
+        assert report_model.entered.wait(5)
+        assert_error(client.get("/report", params={"period": "M"}), 409, "report_running")
+        assert client.get("/results").status_code == 200       # other routes still answer
+    finally:
+        report_model.gate.set()
+        worker.join(10)
+    assert first[0].status_code == 200
+
+
+# --- GET /score ---------------------------------------------------------------------------------
+
+LABELS_NAME = "my_labels.csv"
+
+
+def write_labels_file(data_dir: Path, name: str = LABELS_NAME, labels: dict[str, str] | None = None) -> Path:
+    labels = GROUP_OF if labels is None else labels
+    path = data_dir / name
+    pd.DataFrame(
+        {"comment_id": list(labels), "label_a": list(labels.values()),
+         "label_b": list(labels.values()), "label": list(labels.values())}
+    ).to_csv(path, index=False)
+    return path
+
+
+def write_oof(data_dir: Path, labels_path: Path, synthetic: bool = True, groups: dict[str, str] | None = None) -> None:
+    import hashlib
+    import json
+
+    groups = GROUP_OF if groups is None else groups
+    pd.DataFrame(
+        [(cid, group, "logreg") for cid, group in groups.items()], columns=["comment_id", "group", "model"]
+    ).to_csv(data_dir / "oof_predictions.csv", index=False)
+    meta = {"labels_file_sha256": hashlib.sha256(labels_path.read_bytes()).hexdigest(), "synthetic": synthetic}
+    (data_dir / "oof_predictions.json").write_text(json.dumps(meta))
+
+
+def score_client(data_dir: Path, labels_file: str | None = LABELS_NAME, synthetic: bool = True) -> TestClient:
+    settings = main.Settings(data_dir=data_dir, comments_file="comments.csv",
+                             labels_file=labels_file, synthetic=synthetic)
+    return TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+
+
+def test_score_says_not_available_without_a_labels_setting_and_invents_nothing(client, data_dir):
+    response = client.get("/score")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["available"] is False and body["scores"] is None and body["per_group"] is None
+    assert "FANVOICE_LABELS_FILE" in body["message"] and "not available" in body["message"].lower()
+    assert body["synthetic"] is True and body["banner"] == SYNTHETIC_BANNER
+
+
+def test_score_says_not_available_when_the_labels_file_is_missing(data_dir):
+    body = score_client(data_dir).get("/score").json()
+    assert body["available"] is False and body["scores"] is None
+    assert "not found" in body["message"]
+
+
+def test_score_with_perfect_gemma_answers_by_hand(data_dir):
+    write_results(data_dir, full_results(E4B))
+    write_labels_file(data_dir)
+    response = score_client(data_dir).get("/score")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["available"] is True and body["synthetic"] is True and body["banner"] == SYNTHETIC_BANNER
+    assert body["n_labelled"] == 10 and body["n_scored"] == 10
+    by_model = {row["model"]: row for row in body["scores"]}
+    assert by_model[E4B]["accuracy"] == 1.0 and by_model[E4B]["n_scored"] == 10
+    assert any(name.startswith("majority baseline") for name in by_model)
+    assert set(body["not_scored"]) == {E2B, "logreg", "xgboost"}
+    assert body["groups"] == GROUPS
+    matrix = next(t for t in body["confusion"] if t["model"] == E4B)["rows"]
+    assert matrix[GROUPS.index("praise")][GROUPS.index("praise")] == 2 and sum(map(sum, matrix)) == 10
+    assert body["human"]["kappa"] == 1.0 and body["human"]["n"] == 10
+    assert {row["model"] for row in body["coverage"]} >= {E4B, "logreg"}
+
+
+def test_score_reads_the_ml_models_only_from_the_out_of_fold_file(data_dir):
+    labels_path = write_labels_file(data_dir)
+    # results.csv holds a "perfect" in-sample logreg; the honest out-of-fold file says all praise.
+    write_results(data_dir, full_results("logreg"))
+    write_oof(data_dir, labels_path, groups={cid: "praise" for cid in GROUP_OF})
+    body = score_client(data_dir).get("/score").json()
+    logreg = next(row for row in body["scores"] if row["model"] == "logreg")
+    assert logreg["accuracy"] == pytest.approx(0.2)
+    assert any("in-sample" in text for text in body["warnings"])
+
+
+def test_undefined_numbers_are_null_not_nan(data_dir):
+    write_results(data_dir, full_results(E4B))
+    write_labels_file(data_dir)
+    response = score_client(data_dir).get("/score")
+    assert "NaN" not in response.text
+    groups = {(row["model"], row["group"]): row for row in response.json()["per_group"]}
+    assert groups[(E4B, "other")]["support"] == 1
+    assert groups[(E4B, "other")]["precision"] == 1.0
+
+
+def test_out_of_fold_file_from_other_labels_gives_score_failed(data_dir):
+    labels_path = write_labels_file(data_dir)
+    write_oof(data_dir, labels_path)
+    write_labels_file(data_dir, labels={**GROUP_OF, "c3": "other"})   # the labels changed afterwards
+    error = assert_error(score_client(data_dir).get("/score"), 422, "score_failed")
+    assert "different labels file" in error["message"]
+
+
+def test_synthetic_and_real_are_never_mixed_up_in_score(data_dir):
+    labels_path = write_labels_file(data_dir)
+    write_oof(data_dir, labels_path, synthetic=True)
+    assert_error(score_client(data_dir, synthetic=False).get("/score"), 422, "score_failed")
+
+
+def test_score_refuses_the_answer_key_through_the_api(data_dir):
+    pd.DataFrame({"comment_id": list(GROUP_OF), "intended_group": list(GROUP_OF.values())}).to_csv(
+        data_dir / "intended.csv", index=False
+    )
+    write_results(data_dir, full_results(E4B))
+    error = assert_error(score_client(data_dir, labels_file="intended.csv").get("/score"), 422, "score_failed")
+    assert "intended" in error["message"]
+
+
+def test_score_without_a_comment_table_still_works(data_dir):
+    write_results(data_dir, full_results(E4B))
+    write_labels_file(data_dir)
+    (data_dir / "comments.csv").unlink()
+    body = score_client(data_dir).get("/score").json()
+    assert body["available"] is True
+    assert any("mixed-language split is not shown" in text for text in body["warnings"])
+
+
+@pytest.mark.parametrize("name", ["../labels.csv", "sub/labels.csv", "labels.txt", "", "  "])
+def test_bad_labels_file_names_are_rejected_in_settings(data_dir, name):
+    with pytest.raises(ValueError):
+        main.Settings(data_dir=data_dir, labels_file=name)
+
+
+def test_labels_file_setting_comes_from_the_environment(data_dir):
+    assert main.load_settings({"FANVOICE_LABELS_FILE": "mine.csv"}).labels_file == "mine.csv"
+    assert main.load_settings({}).labels_file is None
+    with pytest.raises(main.SettingsError, match="labels_file"):
+        main.load_settings({"FANVOICE_LABELS_FILE": "../x.csv"})
+
+
+def test_score_response_holds_no_comment_text_or_username(data_dir):
+    write_results(data_dir, full_results(E4B))
+    write_labels_file(data_dir)
+    text = score_client(data_dir).get("/score").text
+    for private in [*COMMENT_TEXTS, *USERNAMES]:
+        assert private not in text
+
+
+def test_score_never_writes_a_file(data_dir):
+    write_results(data_dir, full_results(E4B))
+    labels_path = write_labels_file(data_dir)
+    before = sorted((p.name, p.stat().st_mtime_ns) for p in data_dir.iterdir())
+    labels_before = labels_path.read_bytes()
+    score_client(data_dir).get("/score")
+    assert sorted((p.name, p.stat().st_mtime_ns) for p in data_dir.iterdir()) == before
+    assert labels_path.read_bytes() == labels_before
+
+
+# --- Nothing private leaves ---------------------------------------------------------------------
+
+def test_no_comment_text_or_username_in_any_response(app, client, sorted_data, sort_model, report_model):
+    calls = [
+        ("get", "/results", {}), ("get", "/results", {"params": {"period": "M", "top_n": 50}}),
+        ("get", "/results", {"params": {"model": E2B}}), ("get", "/results", {"params": {"top_n": "x"}}),
+        ("get", "/report", {}), ("get", "/report", {"params": {"period": "M"}}),
+        ("get", "/score", {}), ("get", "/sort/status", {}), ("get", "/nothing", {}),
+        ("post", "/results", {}), ("post", "/sort", {"json": {"model": "x"}}),
+        ("post", "/sort", {"json": {"model": E2B}}), ("post", "/sort", {"json": {}}),
+        ("get", "/results", {"params": {"model": "logreg"}}),
+    ]
+    seen = []
+    for method, path, kwargs in calls:
+        response = getattr(client, method)(path, **kwargs)
+        seen.append(response)
+        if path == "/sort" and response.status_code == 202:
+            wait_sort_finished(client)
+    report_model.reply = "- 999 comments"
+    seen.append(client.get("/report", params={"top_n": 7}))
+    sort_model.error = RuntimeError(f"{SECRET} {COMMENT_TEXTS[0]}")
+    client.post("/sort", json={"model": "gemma4:e2b", "limit": 2})
+    wait_sort_finished(client)
+    seen.append(client.get("/sort/status"))
+
+    assert len(seen) > 10
+    for response in seen:
+        haystack = response.text + str(dict(response.headers))
+        for secret in [*COMMENT_TEXTS, *USERNAMES, SECRET, "spam.example"]:
+            assert secret not in haystack, f"{secret!r} leaked from {response.request.url}"
+
+
+def test_the_collector_dropped_the_username_column(data_dir):
+    table = collector.load_comments(data_dir / "comments.csv", data_dir)
+    assert "username" not in table.columns
+
+
+# --- Local only ---------------------------------------------------------------------------------
+
+def test_cors_allows_the_frontend_and_nothing_else(client, sorted_data):
+    ok = client.options("/results", headers={"Origin": FRONTEND, "Access-Control-Request-Method": "GET"})
+    assert ok.status_code == 200
+    assert ok.headers["access-control-allow-origin"] == FRONTEND
+    assert "access-control-allow-credentials" not in ok.headers
+    allowed = ok.headers["access-control-allow-methods"]
+    assert "GET" in allowed and "POST" in allowed and "DELETE" not in allowed
+
+    bad = client.options("/results", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "GET"})
+    assert "access-control-allow-origin" not in bad.headers
+
+    simple = client.get("/results", headers={"Origin": "http://evil.example"})
+    assert simple.status_code == 200 and "access-control-allow-origin" not in simple.headers
+    mine = client.get("/results", headers={"Origin": "http://localhost:8080"})
+    assert mine.headers["access-control-allow-origin"] == "http://localhost:8080"
+
+
+def test_other_host_names_are_refused(client):
+    assert client.get("/score", headers={"Host": "evil.example"}).status_code == 400
+    assert client.get("/score", headers={"Host": "localhost:8000"}).status_code == 200
+    assert client.get("/score", headers={"Host": "127.0.0.1:8000"}).status_code == 200
+
+
+def test_api_docs_pages_are_off(client):
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert_error(client.get(path), 404, "not_found")
+
+
+def test_unknown_route_and_wrong_method_use_the_error_shape(client):
+    assert_error(client.get("/nope"), 404, "not_found")
+    assert_error(client.post("/results"), 405, "method_not_allowed")
+    assert_error(client.get("/sort"), 405, "method_not_allowed")
+
+
+def test_unexpected_error_is_generic(app, client, sorted_data, monkeypatch):
+    def explode(*args, **kwargs):
+        raise RuntimeError(f"{SECRET} {COMMENT_TEXTS[0]}")
+
+    monkeypatch.setattr(main.counts, "build_counts", explode)
+    error = assert_error(client.get("/results"), 500, "internal_error")
+    assert SECRET not in str(error) and COMMENT_TEXTS[0] not in str(error)
+
+
+# --- Settings -----------------------------------------------------------------------------------
+
+def test_default_settings_are_synthetic_and_local():
+    settings = main.load_settings({})
+    assert settings.synthetic is True and settings.comments_file == "sample_synth.csv"
+    assert settings.frontend_origins == ("http://127.0.0.1:8080", "http://localhost:8080")
+    assert settings.port == 8000 and settings.results_path.name == "results.csv"
+    assert settings.data_dir == collector.DATA_DIR
+
+
+def test_settings_from_the_environment():
+    settings = main.load_settings({
+        "FANVOICE_DATA_FILE": "mine.xlsx", "FANVOICE_DATA_IS_SYNTHETIC": "false",
+        "FANVOICE_FRONTEND_ORIGINS": "http://localhost:5173, http://127.0.0.1:5173/", "FANVOICE_PORT": "9000",
+    })
+    assert settings.comments_file == "mine.xlsx" and settings.synthetic is False
+    assert settings.frontend_origins == ("http://localhost:5173", "http://127.0.0.1:5173")
+    assert settings.port == 9000
+
+
+@pytest.mark.parametrize("env", [
+    {"FANVOICE_FRONTEND_ORIGINS": "*"},
+    {"FANVOICE_FRONTEND_ORIGINS": "http://example.com"},
+    {"FANVOICE_FRONTEND_ORIGINS": "http://localhost:8080.evil.com"},
+    {"FANVOICE_FRONTEND_ORIGINS": "https://127.0.0.1:8080"},
+    {"FANVOICE_FRONTEND_ORIGINS": "http://127.0.0.1:8080,http://0.0.0.0:8080"},
+    {"FANVOICE_DATA_FILE": "../secret.csv"}, {"FANVOICE_DATA_FILE": "/etc/passwd.csv"},
+    {"FANVOICE_DATA_FILE": "raw/other.csv"}, {"FANVOICE_DATA_FILE": "notes.txt"},
+    {"FANVOICE_DATA_IS_SYNTHETIC": "maybe"}, {"FANVOICE_PORT": "abc"}, {"FANVOICE_PORT": "80"},
+])
+def test_bad_settings_stop_the_app_with_a_clear_message(env):
+    with pytest.raises(main.SettingsError) as info:
+        main.load_settings(env)
+    assert str(info.value)
+
+
+# --- Starting the server ------------------------------------------------------------------------
+
+def test_launcher_listens_on_localhost_with_one_worker(monkeypatch):
+    seen = []
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=lambda *a, **k: seen.append((a, k))))
+    assert main.main([]) == 0
+    (args, kwargs), = seen
+    assert args == (main.app,)
+    assert kwargs["host"] == "127.0.0.1" and kwargs["workers"] == 1
+    assert kwargs["port"] == main.app.state.hub.settings.port
+
+    seen.clear()
+    main.main(["--port", "9001"])
+    assert seen[0][1]["port"] == 9001 and seen[0][1]["host"] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("argv", [["--host", "0.0.0.0"], ["--port", "80"], ["--port", "70000"]])
+def test_launcher_has_no_way_to_leave_localhost(monkeypatch, argv):
+    seen = []
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(run=lambda *a, **k: seen.append(k)))
+    with pytest.raises(SystemExit):
+        main.main(argv)
+    assert seen == []
+
+
+# --- Rules about this file ----------------------------------------------------------------------
+
+def test_main_never_talks_to_the_model_or_reads_the_answer_key():
+    source = Path(main.__file__).read_text(encoding="utf-8").lower()
+    assert "ollama" not in source
+    assert "ask_model" not in source
+    for answer_key in ("intended.csv", "labels.csv", "labels.xlsx", "data/synth", "synth/"):
+        assert answer_key not in source
+
+
+def test_a_sort_never_touches_the_real_data_folder(client, data_dir, sort_model):
+    real = collector.DATA_DIR / "results.csv"
+    before = (real.exists(), real.stat().st_mtime_ns if real.exists() else None)
+    client.post("/sort", json={"model": E2B})
+    wait_sort_finished(client)
+    after = (real.exists(), real.stat().st_mtime_ns if real.exists() else None)
+    assert before == after
