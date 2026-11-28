@@ -23,7 +23,7 @@
 html { background: var(--bg); }
 body {
   margin: 0 auto;
-  max-width: 1120px;
+  max-width: 1280px;
   padding: 0 20px 48px;
   background: var(--bg);
   color: var(--text);
@@ -89,13 +89,42 @@ details.help { margin-top: 12px; }
 details.help ol { padding-left: 20px; }
 details.help li { margin: 6px 0; }
 
-/* Controls */
-.controls {
-  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px 18px;
-  padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+/* Steps guide: shown only until something has been sorted */
+.steps { list-style: none; display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 6px; padding: 0; }
+.steps li { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: 0.92rem; }
+.steps li b { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--line); font-family: var(--serif); font-size: 0.85rem; }
+.steps li span { font-size: 0.82rem; opacity: 0.8; }
+.steps li.current { color: var(--text); border-color: var(--accent); }
+.steps li.current b { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.steps li.done b { border-color: var(--accent); color: var(--accent); }
+
+/* Page layout: the answer first; on a wide screen the comments and sorting sit in a column beside the results */
+.layout { display: grid; grid-template-columns: minmax(0, 1fr); }
+.side { margin-top: 24px; }
+.rest, .layout > section { min-width: 0; }
+@media (min-width: 1000px) {
+  .layout { grid-template-columns: minmax(0, 1fr) 360px; grid-template-areas: "hero side" "rest side"; column-gap: 28px; }
+  #hero { grid-area: hero; }
+  .rest { grid-area: rest; }
+  #groups .two, #complaints .two { grid-template-columns: minmax(0, 1fr); }
+  #groups .chart-card, #complaints .chart-card { max-width: 520px; width: 100%; margin: 0 auto; }
+  .side { grid-area: side; margin-top: 34px; position: sticky; top: 56px; align-self: start; max-height: calc(100vh - 72px); overflow-y: auto; }
 }
+
+/* Sorting controls */
+.controls { padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--muted); letter-spacing: 0.04em; text-transform: none; }
-.sorter { display: flex; align-items: flex-end; gap: 10px; margin-left: auto; }
+.controls select { width: 100%; }
+.sorter { display: flex; align-items: flex-end; gap: 10px; }
+.sorter label { flex: 1; min-width: 0; }
+.controls > .note { margin: 10px 0 0; font-size: 0.85rem; }
+.adv { margin-top: 12px; }
+.adv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; margin: 10px 0; }
+.adv button { width: 100%; }
+.side .add-grid { grid-template-columns: minmax(0, 1fr); }
+.side .set-row select { min-width: 0; width: 100%; }
+.side .set-row label { flex: 1; min-width: 0; }
+.side .panel { margin-bottom: 14px; }
 select, button {
   font: inherit; color: var(--text); background: var(--surface-2);
   border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; min-height: 40px;
@@ -126,7 +155,7 @@ button[aria-busy="true"] { opacity: 0.7; cursor: progress; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
-@media (max-width: 860px) { .two { grid-template-columns: minmax(0, 1fr); } .sorter { margin-left: 0; } }
+@media (max-width: 860px) { .two { grid-template-columns: minmax(0, 1fr); } }
 
 .chart-card { margin: 0; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 .chart-card figcaption { color: var(--muted); font-size: 0.9rem; margin-bottom: 8px; }

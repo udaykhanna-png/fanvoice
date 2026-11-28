@@ -25,85 +25,13 @@
   </header>
   <p id="model-note" class="warns" role="status" hidden></p>
 
-  <section id="start" class="panel" aria-labelledby="start-title">
-    <h2 id="start-title">Your comments</h2>
-    <div class="set-row">
-      <label>Working on
-        <select id="set-select"></select>
-      </label>
-      <button id="set-delete" type="button" class="ghost danger" hidden>Delete this set</button>
-    </div>
-    <div id="set-state" class="state" role="status"></div>
-    <details id="add-panel" class="add">
-      <summary>Add your own comments</summary>
-      <fieldset class="choice">
-        <legend>These comments are</legend>
-        <label><input type="radio" name="realness" value="real"> Real comments from my channel</label>
-        <label><input type="radio" name="realness" value="synthetic"> Made-up demo comments</label>
-      </fieldset>
-      <div class="add-grid">
-        <div id="drop-zone" class="dropzone">
-          <p>Drop a <code>.csv</code> or <code>.xlsx</code> file here, or</p>
-          <label class="filebtn">Choose a file<input id="file-input" type="file" accept=".csv,.xlsx"></label>
-          <p id="file-name" class="note"></p>
-        </div>
-        <div class="paste">
-          <label for="paste-box">Or paste comments, one per line</label>
-          <textarea id="paste-box" rows="6" placeholder="Paste the comments here"></textarea>
-        </div>
-      </div>
-      <div class="actions">
-        <button id="add-button" type="button" class="primary" disabled>Add comments</button>
-        <span id="add-hint" class="note" role="status">Choose real or made-up, then drop a file or paste comments.</span>
-      </div>
-      <div id="add-state" class="state" role="status"></div>
-      <details class="help">
-        <summary>How do I get my comments into a file?</summary>
-        <p>YouTube Studio and Instagram have no official button that exports the comments on your videos or posts to a file. Three ways that work:</p>
-        <ol>
-          <li><b>Copy and paste.</b> Copy the comments from the page and paste them into the box above. Each line becomes one comment. Lines that are only <code>Reply</code>, a like count, a time such as “3 days ago”, or an @name are skipped. A comment that runs over several lines becomes several comments.</li>
-          <li><b>A spreadsheet.</b> Paste the comments into Google Sheets or Excel, one per row, type <code>text</code> in the cell above them, and download as CSV UTF-8. Then drop the file here.</li>
-          <li><b>An export tool.</b> Some browser extensions export comments to CSV or Excel. Other companies make them, so check what they collect before you install one.</li>
-        </ol>
-        <p>Your comments stay on this computer. FanVoice removes name columns and @mentions, but it cannot catch a name typed inside a comment, so look over pasted text before you add it.</p>
-      </details>
-    </details>
-  </section>
+  <ol id="steps" class="steps" aria-label="How it works">
+    <li data-step="1"><b>1</b> Add comments <span>or use the demo</span></li>
+    <li data-step="2"><b>2</b> Sort them <span>the AI reads each one</span></li>
+    <li data-step="3"><b>3</b> Read what to make next</li>
+  </ol>
 
-  <section class="controls" aria-label="Controls">
-    <label>Show results from
-      <select id="model-select"></select>
-    </label>
-    <label>Period
-      <select id="period-select">
-        <option value="W">Weekly</option>
-        <option value="M">Monthly</option>
-      </select>
-    </label>
-    <label>Top requests
-      <select id="topn-select">
-        <option value="3">3</option>
-        <option value="5" selected>5</option>
-        <option value="10">10</option>
-      </select>
-    </label>
-    <div class="sorter">
-      <label>Sort with
-        <select id="sorter-select"></select>
-      </label>
-      <label>How many
-        <select id="amount-select"></select>
-      </label>
-      <button id="sort-button" type="button" class="primary">Sort comments</button>
-    </div>
-    <button id="refresh-button" type="button" class="ghost">Refresh</button>
-  </section>
-  <div id="sort-progress" class="progress" hidden>
-    <div class="bar"><span id="sort-progress-fill"></span></div>
-    <p id="sort-progress-text" aria-live="polite"></p>
-  </div>
-
-  <main>
+  <main class="layout">
     <section id="hero" class="block" aria-labelledby="hero-title">
       <h2 id="hero-title">Make this next</h2>
       <p id="topics-note" class="note" hidden></p>
@@ -111,60 +39,147 @@
       <div class="hero-grid" data-body></div>
     </section>
 
-    <section id="groups" class="block" aria-labelledby="groups-title">
-      <h2 id="groups-title">What your audience says</h2>
-      <p class="note">Mixed-language comments (Hinglish and others) are shown as their own ring and column, not hidden.</p>
-      <div class="state" data-state></div>
-      <div class="two" data-body>
-        <figure class="chart-card"><div class="chart-wrap tall"><canvas id="groups-chart" role="img" aria-label="Comments per group, with the mixed-language comments as an inner ring"></canvas></div></figure>
-        <div class="table-wrap"><table id="groups-table"></table></div>
-      </div>
-    </section>
+    <aside class="side" aria-label="Your comments and sorting">
+      <section id="start" class="panel" aria-labelledby="start-title">
+        <h2 id="start-title">Your comments</h2>
+        <div class="set-row">
+          <label>Working on
+            <select id="set-select"></select>
+          </label>
+          <button id="set-delete" type="button" class="ghost danger" hidden>Delete this set</button>
+        </div>
+        <div id="set-state" class="state" role="status"></div>
+        <details id="add-panel" class="add">
+          <summary>Add your own comments</summary>
+          <fieldset class="choice">
+            <legend>These comments are</legend>
+            <label><input type="radio" name="realness" value="real"> Real comments from my channel</label>
+            <label><input type="radio" name="realness" value="synthetic"> Made-up demo comments</label>
+          </fieldset>
+          <div class="add-grid">
+            <div id="drop-zone" class="dropzone">
+              <p>Drop a <code>.csv</code> or <code>.xlsx</code> file here, or</p>
+              <label class="filebtn">Choose a file<input id="file-input" type="file" accept=".csv,.xlsx"></label>
+              <p id="file-name" class="note"></p>
+            </div>
+            <div class="paste">
+              <label for="paste-box">Or paste comments, one per line</label>
+              <textarea id="paste-box" rows="6" placeholder="Paste the comments here"></textarea>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="add-button" type="button" class="primary" disabled>Add comments</button>
+            <span id="add-hint" class="note" role="status">Choose real or made-up, then drop a file or paste comments.</span>
+          </div>
+          <div id="add-state" class="state" role="status"></div>
+          <details class="help">
+            <summary>How do I get my comments into a file?</summary>
+            <p>YouTube Studio and Instagram have no official button that exports the comments on your videos or posts to a file. Three ways that work:</p>
+            <ol>
+              <li><b>Copy and paste.</b> Copy the comments from the page and paste them into the box above. Each line becomes one comment. Lines that are only <code>Reply</code>, a like count, a time such as “3 days ago”, or an @name are skipped. A comment that runs over several lines becomes several comments.</li>
+              <li><b>A spreadsheet.</b> Paste the comments into Google Sheets or Excel, one per row, type <code>text</code> in the cell above them, and download as CSV UTF-8. Then drop the file here.</li>
+              <li><b>An export tool.</b> Some browser extensions export comments to CSV or Excel. Other companies make them, so check what they collect before you install one.</li>
+            </ol>
+            <p>Your comments stay on this computer. FanVoice removes name columns and @mentions, but it cannot catch a name typed inside a comment, so look over pasted text before you add it.</p>
+          </details>
+        </details>
+      </section>
+      <section class="controls" aria-label="Controls">
+        <div class="sorter">
+          <label>How many
+            <select id="amount-select"></select>
+          </label>
+          <button id="sort-button" type="button" class="primary">Sort my comments</button>
+        </div>
+        <p class="note">A few minutes for 300 comments. The smaller, faster AI model is under Advanced.</p>
+        <div id="sort-progress" class="progress" hidden>
+          <div class="bar"><span id="sort-progress-fill"></span></div>
+          <p id="sort-progress-text" aria-live="polite"></p>
+        </div>
+        <details id="advanced" class="more adv">
+          <summary>Advanced</summary>
+          <div class="adv-grid">
+            <label>Sort with
+              <select id="sorter-select"></select>
+            </label>
+            <label>Show results from
+              <select id="model-select"></select>
+            </label>
+            <label>Period
+              <select id="period-select">
+                <option value="W">Weekly</option>
+                <option value="M">Monthly</option>
+              </select>
+            </label>
+            <label>Top requests
+              <select id="topn-select">
+                <option value="3">3</option>
+                <option value="5" selected>5</option>
+                <option value="10">10</option>
+              </select>
+            </label>
+          </div>
+          <button id="refresh-button" type="button" class="ghost">Refresh</button>
+        </details>
+      </section>
+    </aside>
 
-    <section id="complaints" class="block" aria-labelledby="complaints-title">
-      <h2 id="complaints-title">Complaint radar</h2>
-      <div class="state" data-state></div>
-      <div class="two" data-body>
-        <figure class="chart-card"><div class="chart-wrap tall"><canvas id="complaints-chart" role="img" aria-label="Share of each video's comments that are complaints"></canvas></div></figure>
-        <div class="table-wrap"><table id="complaints-table"></table></div>
-      </div>
-    </section>
+    <div class="rest">
+      <section id="groups" class="block" aria-labelledby="groups-title">
+        <h2 id="groups-title">What your audience says</h2>
+        <p class="note">Mixed-language comments (Hinglish and others) are shown as their own ring and column, not hidden.</p>
+        <div class="state" data-state></div>
+        <div class="two" data-body>
+          <figure class="chart-card"><div class="chart-wrap tall"><canvas id="groups-chart" role="img" aria-label="Comments per group, with the mixed-language comments as an inner ring"></canvas></div></figure>
+          <div class="table-wrap"><table id="groups-table"></table></div>
+        </div>
+      </section>
 
-    <section id="trends" class="block" aria-labelledby="trends-title">
-      <h2 id="trends-title">Over time</h2>
-      <div class="state" data-state></div>
-      <div class="two" data-body>
-        <figure class="chart-card"><figcaption>Comments per group</figcaption><div class="chart-wrap"><canvas id="trend-chart" role="img" aria-label="Comments per group over time"></canvas></div></figure>
-        <figure class="chart-card"><figcaption>Content requests per topic</figcaption><div class="chart-wrap"><canvas id="topic-chart" role="img" aria-label="Content requests per topic over time"></canvas></div></figure>
-      </div>
-      <details class="more"><summary>Show the tables</summary>
-        <div class="table-wrap"><table id="trend-table"></table></div>
-        <div class="table-wrap"><table id="topic-table"></table></div>
-      </details>
-    </section>
+      <section id="complaints" class="block" aria-labelledby="complaints-title">
+        <h2 id="complaints-title">Complaint radar</h2>
+        <div class="state" data-state></div>
+        <div class="two" data-body>
+          <figure class="chart-card"><div class="chart-wrap tall"><canvas id="complaints-chart" role="img" aria-label="Share of each video's comments that are complaints"></canvas></div></figure>
+          <div class="table-wrap"><table id="complaints-table"></table></div>
+        </div>
+      </section>
 
-    <section id="report" class="block" aria-labelledby="report-title">
-      <h2 id="report-title">Creator brief</h2>
-      <p class="note">Written by the local AI from the counted numbers only. Every number is checked against the tables, but a person should still read it.</p>
-      <div class="actions">
-        <button id="report-button" type="button" class="primary">Write the brief</button>
-        <button id="download-button" type="button" class="ghost" hidden>Download the brief</button>
-      </div>
-      <div class="state" data-state></div>
-      <article class="brief" data-body></article>
-    </section>
+      <section id="trends" class="block" aria-labelledby="trends-title">
+        <h2 id="trends-title">Over time</h2>
+        <div class="state" data-state></div>
+        <div class="two" data-body>
+          <figure class="chart-card"><figcaption>Comments per group</figcaption><div class="chart-wrap"><canvas id="trend-chart" role="img" aria-label="Comments per group over time"></canvas></div></figure>
+          <figure class="chart-card"><figcaption>Content requests per topic</figcaption><div class="chart-wrap"><canvas id="topic-chart" role="img" aria-label="Content requests per topic over time"></canvas></div></figure>
+        </div>
+        <details class="more"><summary>Show the tables</summary>
+          <div class="table-wrap"><table id="trend-table"></table></div>
+          <div class="table-wrap"><table id="topic-table"></table></div>
+        </details>
+      </section>
 
-    <section id="scores" class="block" aria-labelledby="scores-title">
-      <h2 id="scores-title">How good is the sorting?</h2>
-      <div class="state" data-state></div>
-      <div data-body></div>
-    </section>
+      <section id="report" class="block" aria-labelledby="report-title">
+        <h2 id="report-title">Creator brief</h2>
+        <p class="note">Written by the local AI from the counted numbers only. Every number is checked against the tables, but a person should still read it.</p>
+        <div class="actions">
+          <button id="report-button" type="button" class="primary">Write the brief</button>
+          <button id="download-button" type="button" class="ghost" hidden>Download the brief</button>
+        </div>
+        <div class="state" data-state></div>
+        <article class="brief" data-body></article>
+      </section>
 
-    <section id="coverage" class="block" aria-labelledby="coverage-title">
-      <h2 id="coverage-title">What was counted</h2>
-      <div class="state" data-state></div>
-      <div class="table-wrap" data-body><table id="coverage-table"></table></div>
-    </section>
+      <section id="scores" class="block" aria-labelledby="scores-title">
+        <h2 id="scores-title">How good is the sorting?</h2>
+        <div class="state" data-state></div>
+        <div data-body></div>
+      </section>
+
+      <section id="coverage" class="block" aria-labelledby="coverage-title">
+        <h2 id="coverage-title">What was counted</h2>
+        <div class="state" data-state></div>
+        <div class="table-wrap" data-body><table id="coverage-table"></table></div>
+      </section>
+    </div>
   </main>
 
   <footer class="foot">

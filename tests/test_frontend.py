@@ -268,3 +268,47 @@ def test_a_chart_is_stopped_before_it_is_destroyed_and_not_animated_again() -> N
 def test_the_page_says_why_the_add_button_is_off() -> None:
     assert 'id="add-hint"' in HTML and "Choose real or made-up" in HTML
     assert "Drop a file or paste some comments." in JS and "Choose whether these comments are real or made-up." in JS
+
+
+# --- The restructured page: the answer first, developer controls under "Advanced" -----------------------------------
+
+
+def test_the_answer_comes_before_the_comments_panel() -> None:
+    assert HTML.index('<section id="hero"') < HTML.index('id="start"') < HTML.index('<section id="groups"')
+
+
+def test_the_developer_controls_are_under_advanced_and_the_simple_ones_are_not() -> None:
+    advanced = re.search(r'<details id="advanced".*?</details>', HTML, re.S).group(0)
+    for name in ("sorter-select", "model-select", "period-select", "topn-select", "refresh-button"):
+        assert f'id="{name}"' in advanced, name
+    for name in ("amount-select", "sort-button", "sort-progress"):
+        assert f'id="{name}"' not in advanced, name
+    assert "Sort my comments" in HTML
+
+
+def test_the_page_has_a_three_step_guide_that_is_hidden_once_something_is_sorted() -> None:
+    steps = re.search(r'<ol id="steps".*?</ol>', HTML, re.S).group(0)
+    assert steps.count("<li") == 3 and 'data-step="3"' in steps
+    assert "showSteps(true)" in JS and "showSteps(false, problem.code)" in JS
+    assert "list.hidden = sorted" in JS and "aria-current" in JS
+
+
+def test_before_anything_is_sorted_one_message_is_shown_instead_of_four_empty_sections() -> None:
+    assert "Nothing sorted yet. Press “Sort my comments”" in JS
+    assert "!sorted" in JS and "DETAIL_SECTIONS" in JS
+
+
+def test_wide_screens_get_two_columns_and_phones_one() -> None:
+    assert "@media (min-width: 1000px)" in CSS and "grid-template-areas" in CSS and "position: sticky" in CSS
+    assert 'class="layout"' in HTML and 'class="side"' in HTML
+
+
+def test_a_sort_switches_the_results_to_the_model_that_is_sorting() -> None:
+    # "Show results from" is under Advanced; without this a creator who picks the small model sees an empty page.
+    assert "function showResultsFrom(model)" in JS and "showResultsFrom(model);" in JS
+
+
+def test_saved_results_from_another_model_are_found_instead_of_showing_nothing_sorted() -> None:
+    assert "async function modelWithResults()" in JS and "fetchResults(false, true)" in JS
+    # The retry button gets a click event as its argument; loadResults must still pass only `false`.
+    assert "function loadResults() {\n    return fetchResults(false);" in JS

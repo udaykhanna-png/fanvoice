@@ -216,7 +216,7 @@
 
   function showProblem(id, problem, retry) {
     if (problem.code === "no_results") {
-      showState(id, "", "No results yet. Click “Sort comments” to create them.");
+      showState(id, "", "Nothing sorted yet. Press “Sort my comments” to see what your audience wants next.");
     } else if (problem.code === "no_data_file") {
       showState(id, "", problem.message);
     } else {
@@ -225,6 +225,24 @@
   }
 
   const RESULT_SECTIONS = ["hero", "groups", "complaints", "trends", "coverage"];
+  const DETAIL_SECTIONS = ["groups", "complaints", "trends", "report", "scores", "coverage"];
+
+  // The steps guide shows until something has been sorted. Until then only the "Make this next" box is shown,
+  // with one message, instead of more empty sections.
+  function showSteps(sorted, problemCode) {
+    const list = document.getElementById("steps");
+    list.hidden = sorted;
+    for (const id of DETAIL_SECTIONS) document.getElementById(id).hidden = !sorted;
+    if (sorted) return;
+    const current = problemCode === "no_data_file" ? 1 : 2;
+    for (const item of list.children) {
+      const number = Number(item.dataset.step);
+      item.classList.toggle("done", number < current);
+      item.classList.toggle("current", number === current);
+      if (number === current) item.setAttribute("aria-current", "step");
+      else item.removeAttribute("aria-current");
+    }
+  }
 
   function allResultStates(kind, message) {
     for (const id of RESULT_SECTIONS) showState(id, kind, message);
@@ -487,12 +505,28 @@
     );
   }
 
-  async function fetchResults(quiet) {
-    const query = new URLSearchParams({
-      model: $("#model-select").value,
-      period: $("#period-select").value,
-      top_n: $("#topn-select").value,
-    });
+  function resultsQuery(model) {
+    return new URLSearchParams({ model, period: $("#period-select").value, top_n: $("#topn-select").value });
+  }
+
+  // When the chosen model has nothing sorted yet, another model may have (a set sorted with the smaller model,
+  // then the page reloaded). Ask for the others once, so a person never sees "nothing sorted" over saved results.
+  async function modelWithResults() {
+    const current = $("#model-select").value;
+    for (const option of $("#model-select").options) {
+      if (option.value === current) continue;
+      try {
+        await api("/results?" + resultsQuery(option.value).toString());
+        return option.value;
+      } catch (problem) {
+        if (problem.code === "offline") throw problem;
+      }
+    }
+    return null;
+  }
+
+  async function fetchResults(quiet, triedOthers) {
+    const query = resultsQuery($("#model-select").value);
     if (!quiet) allResultStates("loading", "Loading…");
     try {
       const data = await api("/results?" + query.toString());
@@ -502,10 +536,21 @@
       renderComplaints(data);
       renderTrends(data);
       renderCoverage(data);
+      showSteps(true);
     } catch (problem) {
       if (problem.code === "offline") throw problem;
       if (quiet) return; // a refresh while sorting never replaces what is shown with an error
+      if (problem.code === "no_results" && !triedOthers) {
+        const other = await modelWithResults();
+        if (other) {
+          $("#model-select").value = other;
+          return fetchResults(false, true);
+        }
+      }
       for (const id of RESULT_SECTIONS) showProblem(id, problem, loadResults);
+      // Only the two "nothing to show yet" cases get the guide; any other error keeps every section visible.
+      if (problem.code === "no_results" || problem.code === "no_data_file") showSteps(false, problem.code);
+      else showSteps(true);
     }
   }
 
@@ -793,6 +838,13 @@
     }
   }
 
+  // "Show results from" is under Advanced, so a sort always switches the results to the model that is sorting.
+  // Otherwise a person who picked the smaller model would still be looking at the other model's empty results.
+  function showResultsFrom(model) {
+    const select = $("#model-select");
+    if ([...select.options].some((option) => option.value === model)) select.value = model;
+  }
+
   async function startSort() {
     const model = $("#sorter-select").value;
     const amount = [...AMOUNTS, LABELLED_AMOUNT].find((item) => item.value === $("#amount-select").value) || AMOUNTS[0];
@@ -800,6 +852,7 @@
     try {
       const request = Object.assign({ model }, amount.body);
       const status = await api("/sort", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
+      showResultsFrom(model);
       sortUi(status);
       sortTimer = setTimeout(pollSort, 800);
     } catch (problem) {
@@ -927,7 +980,7 @@
       pickFile(null);
       $("#paste-box").value = "";
       resetReport();
-      say("add-state", "", "Added “" + added.name + "”: " + fmtInt(added.comments) + " comments kept." + leftOut(result.cleaning) + " Now choose how many and click Sort comments.");
+      say("add-state", "", "Added “" + added.name + "”: " + fmtInt(added.comments) + " comments kept." + leftOut(result.cleaning) + " Now choose how many and press Sort my comments.");
       await refreshAll();
     } catch (problem) {
       say("add-state", "error", problem.message);
