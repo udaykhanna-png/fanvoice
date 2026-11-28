@@ -372,3 +372,123 @@ def test_flag_columns_are_boolean(data_dir: Path) -> None:
     df = load_comments(write_csv(data_dir, BASE_ROWS), data_dir)
     assert df["is_spam_flag"].dtype == bool
     assert df["is_mixed_language"].dtype == bool
+
+
+# --- Files from export tools and spreadsheets (all fictional) --------------------------------------
+# Headers as they often come out of comment-export tools. Before these were handled, a camelCase file
+# loaded but silently lost its ids, videos, dates and likes.
+
+EXPORT_ROWS = [
+    ("c1", "Great video, thanks!", "12", "2026-03-01T10:00:00Z", "v1"),
+    ("c2", "Please make one on budget travel", "4", "2026-03-02T11:30:00Z", "v1"),
+    ("c3", "audio was too low", "1", "2026-03-03T09:00:00Z", "v2"),
+]
+
+
+def export_frame(headers: list[str]) -> pd.DataFrame:
+    """headers: names for comment id, author, text, likes, date, video, in that order."""
+    return pd.DataFrame([dict(zip(headers, (cid, "SomeAuthor", text, likes, date, video)))
+                         for cid, text, likes, date, video in EXPORT_ROWS])
+
+
+@pytest.mark.parametrize("headers", [
+    ["commentId", "author", "text", "likeCount", "publishedAt", "videoId"],
+    ["commentId", "authorDisplayName", "textOriginal", "likeCount", "publishedAt", "videoId"],
+    ["Comment ID", "Author", "Comment", "Likes", "Published At", "Video ID"],
+    ["COMMENT_ID", "Author", "Comment Text", "LIKE-COUNT", "Created At", "Video  ID"],
+    ["id", "username", "comment", "likes", "date", "video"],
+])
+def test_common_export_headers_keep_every_column(data_dir: Path, headers: list[str]) -> None:
+    df = load_comments(write_csv(data_dir, export_frame(headers).to_dict("records")), data_dir)
+    assert df["comment_id"].tolist() == ["c1", "c2", "c3"]
+    assert df["video_id"].tolist() == ["v1", "v1", "v2"]
+    assert df["like_count"].tolist() == [12, 4, 1]
+    assert df["published_at"].notna().all()
+    assert df.attrs["cleaning"]["bad_dates"] == 0 and df.attrs["cleaning"]["no_video_id"] == 0
+    assert "author" not in " ".join(df.columns).lower() and "SomeAuthor" not in df.to_csv()
+
+
+def test_an_export_with_plain_and_html_text_uses_the_plain_text(data_dir: Path) -> None:
+    frame = export_frame(["commentId", "author", "textDisplay", "likeCount", "publishedAt", "videoId"])
+    frame["textOriginal"] = frame["textDisplay"]
+    frame["textDisplay"] = frame["textDisplay"].map(lambda text: f"<b>{text}</b> &amp; more")
+    df = load_comments(write_csv(data_dir, frame.to_dict("records")), data_dir)
+    assert df["text"].tolist() == [row[1] for row in EXPORT_ROWS]
+
+
+def test_two_other_text_columns_are_still_refused(data_dir: Path) -> None:
+    frame = export_frame(["commentId", "author", "textDisplay", "likeCount", "publishedAt", "videoId"])
+    frame["comment"] = frame["textDisplay"]
+    with pytest.raises(CollectorError, match="Keep only one"):
+        load_comments(write_csv(data_dir, frame.to_dict("records")), data_dir)
+
+
+def test_a_comments_column_and_a_date_posted_column_are_understood(data_dir: Path) -> None:
+    rows = [{"Username": "u", "Comments": text, "Date Posted": date, "Likes": likes}
+            for _, text, likes, date, _ in EXPORT_ROWS]
+    df = load_comments(write_csv(data_dir, rows), data_dir)
+    assert df["text"].tolist() == [row[1] for row in EXPORT_ROWS]
+    assert df.attrs["cleaning"]["bad_dates"] == 0
+
+
+def test_a_xlsx_export_with_camel_case_headers_loads_the_same(data_dir: Path) -> None:
+    rows = export_frame(["commentId", "author", "text", "likeCount", "publishedAt", "videoId"]).to_dict("records")
+    pd.testing.assert_frame_equal(load_comments(write_csv(data_dir, rows), data_dir),
+                                  load_comments(write_xlsx(data_dir, rows), data_dir), check_dtype=False)
+
+
+@pytest.mark.parametrize("separator", [";", "\t"])
+def test_csv_files_separated_by_semicolons_or_tabs_load(data_dir: Path, separator: str) -> None:
+    path = data_dir / "euro.csv"
+    path.write_text(export_frame(["id", "author", "comment", "likes", "date", "video"]).to_csv(index=False, sep=separator),
+                    encoding="utf-8")
+    df = load_comments(path, data_dir)
+    assert df["text"].tolist() == [row[1] for row in EXPORT_ROWS] and df["like_count"].tolist() == [12, 4, 1]
+
+
+def test_a_comma_in_a_comment_does_not_trigger_the_separator_guess(data_dir: Path) -> None:
+    path = data_dir / "commas.csv"
+    pd.DataFrame({"comment": ["fine; really, good\tvideo", "second one"]}).to_csv(path, index=False)
+    assert load_comments(path, data_dir)["text"].tolist() == ["fine; really, good video", "second one"]
+
+
+def test_a_non_utf8_file_says_how_to_save_it_as_utf8(data_dir: Path) -> None:
+    path = data_dir / "ansi.csv"
+    path.write_bytes("comment\ncaf\xe9 was great\n".encode("cp1252"))
+    with pytest.raises(CollectorError, match="CSV UTF-8"):
+        load_comments(path, data_dir)
+
+
+def test_a_pasted_list_with_no_header_row_says_what_to_add(data_dir: Path) -> None:
+    path = data_dir / "pasted.csv"
+    path.write_text("Great video, thanks!\nPlease make one on budget travel\naudio was too low\n")
+    with pytest.raises(CollectorError, match="type text in the first cell") as err:
+        load_comments(path, data_dir)
+    assert "pasted.csv" in str(err.value) and "'text'" not in str(err.value) and "text" in str(err.value)
+
+
+def test_a_pasted_list_with_a_text_header_loads_with_blank_video_and_dates(data_dir: Path) -> None:
+    path = data_dir / "pasted.csv"
+    path.write_text("text\nGreat video thanks!\nPlease make one on budget travel\naudio was too low\n")
+    df = load_comments(path, data_dir)
+    assert len(df) == 3
+    assert df.attrs["cleaning"]["no_video_id"] == 3 and df.attrs["cleaning"]["bad_dates"] == 3
+
+
+@pytest.mark.parametrize("body", [
+    "text\nGreat video, thanks!\nPlease make one\n",              # the first comment has a comma
+    "text\nGreat video\nSecond one, with a comma\nThird\n",     # a later comment has a comma
+])
+def test_a_comment_with_an_unquoted_comma_is_refused_not_silently_cut(data_dir: Path, body: str) -> None:
+    path = data_dir / "commas.csv"
+    path.write_text(body)
+    with pytest.raises(CollectorError, match="Excel or Google Sheets") as err:
+        load_comments(path, data_dir)
+    assert "commas.csv" in str(err.value)
+    assert "Great video" not in str(err.value) and "Second one" not in str(err.value)  # never the comment text
+
+
+def test_a_quoted_comma_is_kept(data_dir: Path) -> None:
+    path = data_dir / "quoted.csv"
+    path.write_text('text\n"Great video, thanks!"\nPlease make one\n')
+    assert load_comments(path, data_dir)["text"].tolist() == ["Great video, thanks!", "Please make one"]

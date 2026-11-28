@@ -34,15 +34,20 @@ OUTPUT_COLUMNS: list[str] = [
 REQUIRED_COLUMNS: list[str] = ["text"]
 ALLOWED_SUFFIXES: set[str] = {".csv", ".xlsx"}
 
-# Header names (after lowercasing, spaces/hyphens -> underscores) that map to each standard column.
+# Header names (camelCase split, lowercased, spaces/hyphens -> underscores) that map to each standard column.
+# So commentId, Comment ID and comment_id all mean comment_id.
 COLUMN_ALIASES: dict[str, list[str]] = {
     "comment_id": ["comment_id", "id"],
     "video_id": ["video_id", "video"],
     "video_title": ["video_title", "title"],
-    "published_at": ["published_at", "date", "timestamp", "published", "created_at"],
-    "text": ["text", "comment", "comment_text", "content", "message"],
+    "published_at": ["published_at", "date", "timestamp", "published", "created_at", "date_posted", "posted_at"],
+    "text": ["text", "comment", "comments", "comment_text", "content", "message", "text_original", "text_display"],
     "like_count": ["like_count", "likes", "like"],
 }
+
+# Some exports hold the comment twice: as plain text and as HTML. The plain one is used.
+PREFERRED_TEXT_COLUMN: str = "text_original"
+HTML_TEXT_COLUMN: str = "text_display"
 
 MAX_TEXT_CHARS: int = 5000
 PREVIEW_CHARS: int = 30
@@ -65,6 +70,7 @@ URL_PATTERN = re.compile(r"https?://|www\.", re.IGNORECASE)
 DOMAIN_PATTERN = re.compile(r"\b[a-z0-9-]+\.(com|net|org|io|ly|xyz|link|shop)\b")
 # One letter, digit or common symbol repeated 8+ times (emoji runs are not counted).
 REPEAT_PATTERN = re.compile(r"([A-Za-z0-9!?.$*#])\1{7,}")
+CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 MENTION_PATTERN = re.compile(r"@[\w.\-]+")
 DEVANAGARI_PATTERN = re.compile(r"[ऀ-ॿ]")
 WORD_PATTERN = re.compile(r"[a-z]+")
@@ -135,15 +141,37 @@ def read_file(path: Path) -> pd.DataFrame:
     return df.fillna("").astype(str)
 
 
+_COMMA_HELP: str = (
+    "some rows do not fit the header, usually a comment with a comma that is not inside quotes, or a "
+    "quote mark that is not closed. Save the file from Excel or Google Sheets as CSV, which adds the "
+    "quotes for you."
+)
+
+
 def _read_csv(path: Path) -> pd.DataFrame:
     try:
-        return pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        # Excel in some countries saves with ; or tabs between columns. Look at the header first:
+        # if it is one "column" with that separator inside, read the file with it.
+        header = pd.read_csv(path, nrows=0, dtype=str, encoding="utf-8-sig").columns
+        separator = ","
+        if len(header) == 1:
+            separator = next((sep for sep in (";", "\t") if sep in str(header[0])), ",")
+        df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig", sep=separator)
+        if not isinstance(df.index, pd.RangeIndex):
+            # pandas found one more field in the data rows than in the header and quietly used the
+            # first field as a row label, which would shift every comment into the wrong column.
+            raise CollectorError(f"{path.name}: {_COMMA_HELP}")
+        return df
     except pd.errors.EmptyDataError as err:
         raise CollectorError(f"{path.name}: the file is empty.") from err
-    except (pd.errors.ParserError, UnicodeDecodeError) as err:
+    except pd.errors.ParserError as err:
         raise CollectorError(
-            f"{path.name}: could not read the CSV ({type(err).__name__}). "
-            "Check it is UTF-8 and the quotes are balanced."
+            f"{path.name}: could not read the CSV ({type(err).__name__}). {_COMMA_HELP}"
+        ) from err
+    except UnicodeDecodeError as err:
+        raise CollectorError(
+            f"{path.name}: could not read the CSV ({type(err).__name__}). It must be UTF-8. "
+            "In Excel use Save As, 'CSV UTF-8'. In Google Sheets use File, Download, CSV."
         ) from err
 
 
@@ -162,6 +190,9 @@ def map_columns(df: pd.DataFrame, path: Path) -> pd.DataFrame:
     rename: dict[str, str] = {}
     for standard, aliases in COLUMN_ALIASES.items():
         matches = [col for col, norm in headers.items() if norm in aliases]
+        if standard == "text" and len(matches) == 2 \
+                and {headers[col] for col in matches} == {PREFERRED_TEXT_COLUMN, HTML_TEXT_COLUMN}:
+            matches = [col for col in matches if headers[col] == PREFERRED_TEXT_COLUMN]
         if len(matches) > 1:
             raise CollectorError(
                 f"{path.name}: columns {matches} all mean '{standard}'. Keep only one."
@@ -171,13 +202,16 @@ def map_columns(df: pd.DataFrame, path: Path) -> pd.DataFrame:
     missing = [col for col in REQUIRED_COLUMNS if col not in rename.values()]
     if missing:
         raise CollectorError(
-            f"{path.name}: missing required column(s): {', '.join(missing)}."
+            f"{path.name}: missing required column(s): {', '.join(missing)}. "
+            "The first row must be a header row. If the file is only a list of comments, "
+            "type text in the first cell above them."
         )
     return df[list(rename)].rename(columns=rename)
 
 
 def _normalise_header(name: object) -> str:
-    return str(name).strip().lower().replace(" ", "_").replace("-", "_")
+    split = CAMEL_BOUNDARY.sub("_", str(name).strip())
+    return re.sub(r"[\s\-_]+", "_", split.lower())
 
 
 def _fill_optional_columns(df: pd.DataFrame) -> pd.DataFrame:

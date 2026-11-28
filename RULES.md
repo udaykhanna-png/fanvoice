@@ -35,6 +35,7 @@
 - Read `.xlsx` files with pandas `read_excel` (uses the open-source `openpyxl` library).
 - Reject any other file type with a clear error message.
 - **(added)** Map each file's column names to our standard columns, and name the file and column in any error.
+- **(added 2026-11-28)** Understand the header styles of common export tools: `commentId`, `Comment ID` and `comment_id` all mean the same column; `Comments`, `textOriginal` (preferred over `textDisplay` when a file has both) and `Date Posted` are accepted; `;` or tab separated files load. A file whose comments are not inside CSV quotes (a comma in a comment), or that is not UTF-8, is refused with a message that says how to save it properly, never cut or guessed. A file with no header row gets a message saying to type `text` above the comments.
 - Remove usernames and any columns that are not needed (see Output).
 - Remove exact duplicates and empty or emoji-only rows.
 - **(changed)** Mark obvious spam (links, repeated characters) with a flag. Do not delete it, because `spam` is one of the 7 groups and its accuracy must be measured.
