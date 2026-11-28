@@ -231,8 +231,18 @@ def test_multi_word_keyword_matches():
     ]
 
 
-def test_default_topics_are_empty_so_every_request_is_unmatched():
+def test_default_topics_are_the_plans_keywords():
+    # The fixture's requests mention "excel" twice (hand-counted: 2 comments, 6 likes); the other
+    # 3 requests name none of the plan's topics.
     result = build_counts(make_comments(), make_results(), MODEL)
+    assert result["top_requests"].to_dict("records") == [
+        {"rank": 1, "topic": "excel", "comments": 2, "likes": 6, "mixed": 0},
+    ]
+    assert coverage(result)["unmatched_requests"] == 3
+
+
+def test_no_topics_means_every_request_is_unmatched():
+    result = build_counts(make_comments(), make_results(), MODEL, topics={})
     assert result["top_requests"].empty
     assert coverage(result)["unmatched_requests"] == 5
 

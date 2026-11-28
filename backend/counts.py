@@ -37,9 +37,20 @@ REQUEST_GROUP: str = GROUPS[2]
 COMPLAINT_GROUP: str = GROUPS[3]
 
 # Topic name -> keywords. Matching ignores case and uses whole words only.
-# Empty until docs/synth_plan.md exists; fill it in from there (BBA partner).
-# Until then every content request is counted as unmatched.
-TOPIC_KEYWORDS: dict[str, list[str]] = {}
+# Copied from the "Topics and keywords" table in docs/synth_plan.md (DRAFT, waiting for the BBA
+# partner's review). The synthetic comments use exactly these topics; for real comments the BBA
+# partner should extend the list. A content request that names none of them is counted as unmatched.
+# synth.TOPIC_KEYWORDS holds the other copy, and tests/test_synth.py checks the two stay equal.
+TOPIC_KEYWORDS: dict[str, list[str]] = {
+    "system design": ["system design", "hld", "lld"],
+    "react": ["react", "reactjs", "react.js"],
+    "rust": ["rust", "rustlang"],
+    "interview prep": ["interview", "interviews", "leetcode", "dsa"],
+    "linux": ["linux", "ubuntu"],
+    "kubernetes": ["kubernetes", "k8s"],
+    "flutter": ["flutter"],
+    "excel": ["excel", "spreadsheet"],
+}
 
 # "W" = weeks starting on Monday, "M" = calendar months.
 PERIODS: dict[str, str] = {"W": "W-SUN", "M": "M"}
