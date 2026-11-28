@@ -123,7 +123,7 @@
 
 **Allowed**
 - Count comments per group (with `is_mixed_language` shown as its own split).
-- Rank the top content requests (grouping similar requests by topic keywords or by the sorter's text, decided in the plan).
+- Rank the top content requests, grouping similar requests by topic keywords (open decision 2, settled).
 - Count complaints per video and show the most complained-about videos.
 - Weekly or monthly trends over the date range.
 - Pure pandas. No AI.
@@ -166,7 +166,7 @@
 - Work out agreement overall and per group.
 - Return numbers and the list of wrong answers.
 - **(added)** Work out agreement between the two human labellers (Cohen's kappa), so the AI's score can be judged against it.
-- **(added)** Score all models on the same labels, side by side: Gemma `e4b`, Gemma `e2b`, and the ML models `logreg` and `xgboost`. ML models are scored only on out-of-fold predictions (see the ML rules).
+- **(added)** Score all models on the same labels, side by side: Gemma `e4b`, Gemma `e2b`, and the ML models `logreg` and `xgboost`. ML models are scored only on out-of-fold predictions (`data/oof_predictions.csv`, see the ML rules); their rows in `results.csv` are in-sample and are ignored.
 
 **Never**
 - Edit the labels file.
@@ -232,7 +232,9 @@
 - Tune on the test folds.
 - Save a model whose training data it cannot describe (count and hash).
 
-**Output:** out-of-fold predictions (`comment_id`, `group`, `model`) and saved models.
+**Output:** out-of-fold predictions (`comment_id`, `group`, `model`) and saved models. The CLI writes the
+out-of-fold predictions to `data/oof_predictions.csv`, plus `data/oof_predictions.json` (labels-file hash, synthetic
+flag, counts) so `score.py` can refuse predictions made from other labels. They are never mixed into `results.csv`.
 
 **Tests:** on a tiny fake labelled set, both models train and predict; the same seed gives the same predictions; every prediction is one of the 7 groups; a missing label is reported, not ignored; no comment is scored by a model that trained on it.
 
@@ -357,6 +359,7 @@
 
 ## Open decisions (settle before building)
 
-1. **Who writes the synthetic comments?** Rule 4 says Claude Code is for building only. Options: write them with Gemma through `ai.py` (consistent with the rules, slower), or use hand-written templates and phrase lists in plain Python.
-2. **How are "similar requests" grouped** for the top-5 list? Keyword topics (simple, predictable) or asking the model to name the topic of each request (flexible, needs checking).
-3. **Is `gemma4:e4b` the "bigger" model for the comparison?** Rule 3 means the comparison must be between two local models, such as `e4b` against `e2b`.
+1. **Who writes the synthetic comments?** **Settled 2026-11-28:** hand-written templates and phrase lists in plain Python, with a fixed seed (`docs/synth_plan.md`).
+2. **How are "similar requests" grouped** for the top-5 list? **Settled 2026-11-27:** keyword topics in plain pandas (`TOPIC_KEYWORDS` in `counts.py`).
+3. **Is `gemma4:e4b` the "bigger" model for the comparison?** **Settled 2026-11-28:** yes; `gemma4:e2b` is the smaller one.
+4. **Does an ML model ever replace Gemma in `/sort`?** Default: no. Decide after `score.py` shows the results.

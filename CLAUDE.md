@@ -70,7 +70,12 @@ split in results. They are harder, so do not hide them. Full definitions, exampl
 (no username column).
 
 **Sorter and ML output (saved in `data/results.csv`):** `comment_id, group, is_mixed_language, model`
-where `model` is `gemma4:e4b`, `gemma4:e2b`, `logreg` or `xgboost`.
+where `model` is `gemma4:e4b`, `gemma4:e2b`, `logreg` or `xgboost`. The `logreg` and `xgboost` rows here come from
+the model fitted on all labels, so for the labelled comments they are in-sample: never score from them.
+
+**Out-of-fold predictions (written by `ml/train.py`):** `data/oof_predictions.csv` (`comment_id, group, model`) plus
+`data/oof_predictions.json` (hash of the labels file, synthetic flag, counts). `score.py` scores the ML models only
+from these, and refuses them if the labels file changed or the synthetic flag differs. Both are gitignored.
 
 **Folders:**
 ```
@@ -79,6 +84,7 @@ data/sample.csv  cleaned, anonymised (or synthetic) comments
 data/labels.csv  the hand labels
 data/synth/      intended.csv (the generator's intended groups). Keep it away from the labellers.
 data/results.csv each model's groups and which model made them
+data/oof_predictions.csv/.json  out-of-fold ML predictions and what they came from (train.py). GITIGNORED.
 models/          trained ML files and their metadata. Local only. GITIGNORED.
 docs/            synth_plan.md, data_sources.md
 labels/          guide.md
@@ -155,14 +161,24 @@ Steps 7–9 need the hand-labelled comments. Until the 300 labels exist, test th
 
 ## Open decisions (settle before building those parts)
 
-1. Who writes the synthetic comments: Gemma through `ai.py`, or hand-written templates in plain Python?
-2. How similar content requests are grouped for the top-5 list: keyword topics, or the model naming the topic?
-3. Confirm `gemma4:e4b` is the bigger model and `gemma4:e2b` the smaller one for the comparison (`ollama list`).
+1. **Settled 2026-11-28:** hand-written templates in plain Python, fixed seed. No AI writes the synthetic comments.
+2. **Settled 2026-11-27:** keyword topics, plain pandas, in `counts.py` (`TOPIC_KEYWORDS`). Keywords come from
+   `docs/synth_plan.md`.
+3. **Settled 2026-11-28:** `gemma4:e4b` is the bigger model, `gemma4:e2b` the smaller one (`ollama list`).
 4. Does an ML model ever replace Gemma in `/sort`? Default: no. Decide only after `score.py` shows the results.
+
+## Setup notes
+
+- XGBoost on macOS needs the OpenMP library: `brew install libomp`, or `import xgboost` fails.
+- `/score` stays "not available" until `FANVOICE_LABELS_FILE` (a file name inside `data/`) is set in `.env`
+  to the finished hand labels.
 
 ## Current status
 
-- [ ] Repo, `.venv` and `requirements.txt` set up
-- [ ] `docs/synth_plan.md` written (fictional channel, videos, planted requests, group mix)
-- [ ] `labels/guide.md` drafted
-- [ ] Open decisions above settled
+- [x] Build steps 1–12 built and tested (`backend/`, 614 tests). Step 13 (`frontend/`) not started.
+- [ ] Hand labels (`data/labels.csv`) do not exist yet: train, predict and score have only run on tiny fake data
+
+- [x] Repo, `.venv` and `requirements.txt` set up
+- [ ] `docs/synth_plan.md` written (DRAFT exists 2026-11-28, waiting for BBA partner review)
+- [x] `labels/guide.md` drafted (DRAFT 2026-11-28, waiting for BBA partner review, then freeze before labelling)
+- [ ] Open decisions above settled (1–3 settled; 4 waits for `score.py`)
