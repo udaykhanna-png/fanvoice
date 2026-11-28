@@ -15,3 +15,4 @@ data/labelling/
 
 # Comment sets added through the page (cleaned real comments and their results): never committed
 data/uploads/
+.DS_Store
