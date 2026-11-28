@@ -6,6 +6,9 @@ Routes (JSON in, JSON out, every body checked by a Pydantic model):
     GET  /results       the counted tables from counts.py
     GET  /report        the written report, numbers checked by report.py
     GET  /score         every model compared with the hand labels (score.py), or "not available"
+    GET  /datasets      the demo comments and the sets that were added; POST /upload, POST /paste add one
+                        (always saying real or synthetic); POST /datasets/<id>/activate shows one;
+                        DELETE /datasets/<id> removes one (never the demo)
     GET  /status        can sorting start? Is the AI model there? (ai.py checks; no prompt is sent)
     GET  /              the web page itself (the files in frontend/), so one address does everything
 
@@ -14,7 +17,8 @@ What this file never does:
     * counting, ranking or arithmetic. That is counts.py.
     * return comment text, usernames or raw rows. Response models list their fields one by one,
       so anything else is dropped, and error messages never hold comment text.
-    * take a file path from a request. The comments file is a setting.
+    * take a file path from a request. The comments file is a setting, or a set added through datasets.py
+      (the body of /upload is the file's bytes; its name is only used for the ending and a display name).
     * read the synthetic generator's answer key. It never opens the hand labels itself either:
       /score (and the "labelled" pick of /sort) pass the file named in the FANVOICE_LABELS_FILE
       setting to score.py, which refuses the answer key. Without that setting /score says
@@ -54,12 +58,13 @@ from dotenv import load_dotenv
 from fastapi import Body, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from backend import ai, collector, counts, report, score, sorter
+from backend import ai, collector, counts, datasets, report, score, sorter
 from backend.groups import GROUPS
 from backend.synth import SYNTHETIC_BANNER
 from backend.synth import TOPIC_KEYWORDS as SYNTH_TOPIC_KEYWORDS
@@ -88,6 +93,8 @@ PERIODS: tuple[str, ...] = tuple(counts.PERIODS)
 
 MAX_TOP_N: int = 50
 MAX_BODY_BYTES: int = 4096
+# Routes that take a bigger body: the uploaded file, and pasted text (up to 4 bytes per character).
+BODY_LIMITS: dict[str, int] = {"/upload": datasets.MAX_UPLOAD_BYTES, "/paste": datasets.MAX_PASTE_CHARS * 4 + 4096}
 MAX_COMMENTS_PER_SORT: int = 20_000
 SORT_CHUNK_SIZE: int = 25
 REPORT_CACHE_SIZE: int = 8
@@ -102,6 +109,10 @@ CHECK_NOTE: str = (
 SCORE_UNAVAILABLE: str = (
     "Scores are not available yet: no hand labels file is set. Put the finished hand labels in "
     "data/ and set FANVOICE_LABELS_FILE to its name. No numbers are shown rather than made-up ones."
+)
+SCORE_FOR_ADDED_SET: str = (
+    "Scores are only shown for the demo comments, which have hand labels. Comments you add are not scored, "
+    "because nobody has labelled them. No numbers are shown rather than made-up ones."
 )
 SCORE_FILE_MISSING: str = (
     "Scores are not available yet: the hand labels file named in FANVOICE_LABELS_FILE was not "
@@ -128,6 +139,7 @@ class Settings(BaseModel):
 
     data_dir: Path = collector.DATA_DIR
     comments_file: str = DEFAULT_COMMENTS_FILE
+    results_file: str = RESULTS_FILE
     labels_file: str | None = None
     synthetic: bool = True
     sort_workers: int = Field(default=1, ge=1, le=sorter.MAX_WORKERS)
@@ -169,7 +181,7 @@ class Settings(BaseModel):
 
     @property
     def results_path(self) -> Path:
-        return self.data_dir / RESULTS_FILE
+        return self.data_dir / self.results_file
 
     @property
     def oof_path(self) -> Path:
@@ -327,6 +339,7 @@ class ResultsResponse(DataLabel):
     trend: list[dict[str, str | int]]
     topic_trend: list[dict[str, str | int]]
     coverage: list[CoverageRow]
+    topics_note: str | None = None      # set when the topics were found automatically, or none were found
 
 
 class SortStatus(DataLabel):
@@ -432,6 +445,36 @@ class StatusResponse(DataLabel):
     message: str
 
 
+class DatasetInfo(BaseModel):
+    id: str
+    name: str
+    synthetic: bool
+    kind: str            # "demo", "upload" or "paste"
+    comments: int | None = None
+    created: str = ""
+    active: bool = False
+
+
+class DatasetsResponse(BaseModel):
+    active: str
+    datasets: list[DatasetInfo]
+
+
+class UploadResponse(BaseModel):
+    dataset: DatasetInfo
+    cleaning: dict[str, int]
+    datasets: list[DatasetInfo]
+
+
+class PasteRequest(BaseModel):
+    """Body of POST /paste. Whether the comments are real or synthetic must be said."""
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(max_length=datasets.MAX_PASTE_CHARS)
+    synthetic: bool
+    title: str | None = Field(default=None, max_length=200)
+
+
 class ErrorBody(BaseModel):
     code: str
     message: str
@@ -499,10 +542,45 @@ class Hub:
     job: SortJob | None = None
     thread: threading.Thread | None = None
     report_cache: dict[tuple, ReportResponse] = field(default_factory=dict)
+    active_id: str = datasets.DEMO_ID     # which comment set the page is working on
 
 
 def _hub(request: Request) -> Hub:
     return request.app.state.hub
+
+
+def _active(hub: Hub) -> Settings:
+    """The settings as they apply to the comment set in use: the demo file, or one that was added."""
+    settings = hub.settings
+    if hub.active_id == datasets.DEMO_ID:
+        return settings
+    try:
+        info = datasets.get_dataset(settings.data_dir, hub.active_id)
+    except datasets.DatasetError:
+        hub.active_id = datasets.DEMO_ID          # the set was removed by hand: back to the demo
+        return settings
+    return settings.model_copy(update={
+        "comments_file": datasets.comments_file(info.id), "results_file": datasets.results_file(info.id),
+        "labels_file": None, "synthetic": info.synthetic,
+    })
+
+
+def _dataset_infos(hub: Hub) -> list[DatasetInfo]:
+    settings = hub.settings
+    demo = DatasetInfo(
+        id=datasets.DEMO_ID, kind="demo", synthetic=settings.synthetic,
+        name="Demo comments (made up)" if settings.synthetic else Path(settings.comments_file).stem,
+    )
+    added = [DatasetInfo(id=item.id, name=item.name, synthetic=item.synthetic, kind=item.kind,
+                         comments=item.comments, created=item.created)
+             for item in datasets.list_datasets(settings.data_dir)]
+    found = [demo, *added]
+    for item in found:
+        item.active = item.id == hub.active_id
+    if not any(item.active for item in found):
+        hub.active_id = datasets.DEMO_ID
+        demo.active = True
+    return found
 
 
 def _label(settings: Settings) -> dict[str, object]:
@@ -511,7 +589,7 @@ def _label(settings: Settings) -> dict[str, object]:
 
 def _sort_status(hub: Hub) -> SortStatus:
     job = hub.job
-    label = _label(hub.settings)
+    label = _label(_active(hub))
     if job is None:
         return SortStatus(state="idle", **label)
     return SortStatus(
@@ -564,15 +642,30 @@ def _load_results(settings: Settings) -> pd.DataFrame:
                    "The results file is being written. Try again in a few seconds.")
 
 
+AUTO_TOPICS_NOTE: str = (
+    "These topics were found automatically from the words and word pairs that several people used in their "
+    "content requests. They are rough: a person should read them."
+)
+NO_TOPICS_NOTE: str = (
+    "No topic was named by at least two content requests, so there is no ranking yet. It needs more sorted comments."
+)
+
+
 def _topics(settings: Settings) -> dict[str, list[str]]:
-    """counts.TOPIC_KEYWORDS when it is filled in, else the synthetic plan's keywords."""
-    if counts.TOPIC_KEYWORDS:
-        return counts.TOPIC_KEYWORDS
-    return SYNTH_TOPIC_KEYWORDS if settings.synthetic else {}
+    """The keyword list for these comments. Synthetic comments use the synthetic plan's keywords.
+
+    Real comments use a keyword list only if someone replaced the synthetic one in counts.TOPIC_KEYWORDS;
+    otherwise they get none here, and _build_tables finds topics from the requests themselves.
+    """
+    keywords = counts.TOPIC_KEYWORDS
+    if settings.synthetic:
+        return keywords or SYNTH_TOPIC_KEYWORDS
+    return keywords if keywords and keywords != SYNTH_TOPIC_KEYWORDS else {}
 
 
 def _build_tables(settings: Settings, model: str, period: str,
-                  top_n: int) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]:
+                  top_n: int) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object], str | None]:
+    """The comments, the results, the counted tables, and a note about where the topics came from."""
     comments = _load_comments(settings)
     results = _load_results(settings)
     present = {str(m).strip() for m in results["model"].dropna()}
@@ -581,12 +674,17 @@ def _build_tables(settings: Settings, model: str, period: str,
         found = ", ".join(sorted(present)) or "none"
         raise ApiError(404, "no_results",
                        f"No results for model {model!r} yet. Models in the results: {found}.{hint}")
+    topics = _topics(settings)
+    note: str | None = None
     try:
-        tables = counts.build_counts(comments, results, model, topics=_topics(settings),
+        if not topics and not settings.synthetic:
+            topics = counts.discover_topics(comments, results, model)
+            note = AUTO_TOPICS_NOTE if topics else NO_TOPICS_NOTE
+        tables = counts.build_counts(comments, results, model, topics=topics,
                                      period=period, top_n=top_n)
     except ValueError as err:
         raise ApiError(500, "data_error", _safe(err, settings.data_dir)) from None
-    return comments, results, tables
+    return comments, results, tables, note
 
 
 def _rows(frame: pd.DataFrame) -> list[dict[str, object]]:
@@ -604,9 +702,8 @@ def _stamp(path: Path) -> tuple[int, int] | None:
 
 # --- Sorting in the background ------------------------------------------------------------------
 
-def _run_job(hub: Hub, job: SortJob, comments: pd.DataFrame) -> None:
+def _run_job(hub: Hub, job: SortJob, comments: pd.DataFrame, settings: Settings) -> None:
     """Sort in chunks, so progress can be shown and a failure keeps what was saved."""
-    settings = hub.settings
     try:
         size = SORT_CHUNK_SIZE * settings.sort_workers   # a bigger chunk keeps every worker busy
         for start in range(0, len(comments), size):
@@ -630,6 +727,27 @@ def _run_job(hub: Hub, job: SortJob, comments: pd.DataFrame) -> None:
         job.state = "failed"
     finally:
         hub.sort_lock.release()
+
+
+def _check_origin(request: Request, settings: Settings) -> None:
+    origin = request.headers.get("origin")
+    # The page served by this backend asks from its own address, which the host check already
+    # limited to 127.0.0.1 or localhost; the older 8080 page is in frontend_origins.
+    own_origin = f"http://{request.headers.get('host', '')}"
+    if origin is not None and origin not in settings.frontend_origins and origin != own_origin:
+        raise ApiError(403, "origin_not_allowed", "Requests are accepted only from the local frontend.")
+
+
+def _no_sort_running(hub: Hub) -> None:
+    if hub.sort_lock.locked():
+        raise ApiError(409, "sort_running", "A sort is running. Wait for it to finish, then try again.")
+
+
+_DATASET_STATUS = {"too_large": 413, "not_found": 404, "too_many_sets": 409, "bad_id": 422}
+
+
+def _dataset_error(err: datasets.DatasetError, data_dir: Path) -> ApiError:
+    return ApiError(_DATASET_STATUS.get(err.code, 422), err.code, _safe(err, data_dir))
 
 
 def _pick_comments(settings: Settings, comments: pd.DataFrame, body: SortRequest) -> pd.DataFrame:
@@ -718,15 +836,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def limit_body(request: Request, call_next):  # noqa: ANN001
         if request.method in {"POST", "PUT", "PATCH"}:
             length = request.headers.get("content-length", "0")
-            if "transfer-encoding" in request.headers or not length.isdigit() \
-                    or int(length) > MAX_BODY_BYTES:
-                return _error_response(413, "too_large", f"The request body must be under {MAX_BODY_BYTES} bytes.")
+            limit = BODY_LIMITS.get(request.url.path, MAX_BODY_BYTES)
+            if "transfer-encoding" in request.headers or not length.isdigit() or int(length) > limit:
+                return _error_response(413, "too_large", f"The request body must be under {limit:,} bytes.")
         return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.frontend_origins),
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST"],   # DELETE is same-origin only: the page served by this backend
         allow_headers=["Content-Type"],
         allow_credentials=False,
     )
@@ -766,12 +884,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    body: Annotated[SortRequest | None, Body()] = None) -> SortStatus:
         """Start sorting in the background. Poll GET /sort/status. One sort at a time."""
         hub = _hub(request)
-        origin = request.headers.get("origin")
-        # The page served by this backend asks from its own address, which the host check already
-        # limited to 127.0.0.1 or localhost; the older 8080 page is in frontend_origins.
-        own_origin = f"http://{request.headers.get('host', '')}"
-        if origin is not None and origin not in settings.frontend_origins and origin != own_origin:
-            raise ApiError(403, "origin_not_allowed", "Requests are accepted only from the local frontend.")
+        _check_origin(request, settings)
 
         body = body or SortRequest()
         model = body.model or _default_model()
@@ -780,14 +893,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise ApiError(409, "sort_running", "A sort is already running. Check GET /sort/status.",
                            status=_sort_status(hub).model_dump())
         try:
-            comments = _load_comments(settings)
+            cfg = _active(hub)
+            comments = _load_comments(cfg)
             if comments.empty:
                 raise ApiError(422, "no_comments", "The comments file has no usable comments.")
-            comments = _pick_comments(settings, comments, body)
+            comments = _pick_comments(cfg, comments, body)
             comments = comments[["comment_id", "text", "is_mixed_language"]]
             job = SortJob(job_id=os.urandom(6).hex(), model=model, total=len(comments), pick=body.pick)
             hub.job = job
-            hub.thread = threading.Thread(target=_run_job, args=(hub, job, comments),
+            hub.thread = threading.Thread(target=_run_job, args=(hub, job, comments, cfg),
                                           daemon=True, name="fanvoice-sort")
             hub.thread.start()
         except BaseException:
@@ -804,8 +918,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_results(request: Request, query: Annotated[ResultsQuery, Query()]) -> ResultsResponse:
         """The counted tables for one model's groups."""
         hub = _hub(request)
+        cfg = _active(hub)
         model = query.model or _default_model()
-        _, _, tables = _build_tables(settings, model, query.period, query.top_n)
+        _, _, tables, topics_note = _build_tables(cfg, model, query.period, query.top_n)
         return ResultsResponse(
             model=model, period=query.period, top_n=query.top_n, sort_state=_sort_state(hub),
             group_counts=_rows(tables["group_counts"]),
@@ -815,17 +930,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             trend=_rows(tables["trend"]),
             topic_trend=_rows(tables["topic_trend"]),
             coverage=_rows(tables["coverage"]),
-            **_label(settings),
+            topics_note=topics_note,
+            **_label(cfg),
         )
 
     @app.get("/report", response_model=ReportResponse, responses=error_models)
     def get_report(request: Request, query: Annotated[ReportQuery, Query()]) -> ReportResponse:
         """The written report. The model is asked at most once per set of inputs."""
         hub = _hub(request)
+        cfg = _active(hub)
         model = query.model or _default_model()
         writer = query.writer_model or _default_model()
-        key = (model, writer, query.period, query.top_n,
-               _stamp(settings.results_path), _stamp(settings.comments_path))
+        key = (hub.active_id, model, writer, query.period, query.top_n,
+               _stamp(cfg.results_path), _stamp(cfg.comments_path))
         cached = hub.report_cache.get(key)
         if cached is not None:
             return cached.model_copy(update={"cached": True, "sort_state": _sort_state(hub)})
@@ -833,13 +950,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not hub.report_lock.acquire(blocking=False):
             raise ApiError(409, "report_running", "A report is already being written. Try again shortly.")
         try:
-            comments, results, tables = _build_tables(settings, model, query.period, query.top_n)
+            comments, results, tables, _ = _build_tables(cfg, model, query.period, query.top_n)
             if int(tables["group_counts"]["count"].sum()) == 0:
                 raise ApiError(404, "no_results",
                                "None of the saved results match the comments file, so there is nothing to report on.")
             try:
                 written = report.write_report(tables, comments, results, writer_model=writer,
-                                              synthetic=settings.synthetic)
+                                              synthetic=cfg.synthetic)
             except report.NumberCheckError as err:
                 numbers = [n for n in err.bad_numbers if _PLAIN_NUMBER.match(n)]
                 raise ApiError(
@@ -849,16 +966,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     bad_numbers=numbers,
                 ) from None
             except report.ReportError as err:
-                raise ApiError(502, "report_failed", _safe(err, settings.data_dir)) from None
+                raise ApiError(502, "report_failed", _safe(err, cfg.data_dir)) from None
             except ai.AIError as err:
-                raise ApiError(503, "model_unavailable", _safe(err, settings.data_dir)) from None
+                raise ApiError(503, "model_unavailable", _safe(err, cfg.data_dir)) from None
 
             response = ReportResponse(
                 text=written.text, model=model, writer_model=written.writer_model,
                 sort_state=_sort_state(hub),
                 sources=[{"number": s.number, "table": s.table, "where": s.where} for s in written.sources],
                 example_ids=list(written.example_ids),
-                **_label(settings),
+                **_label(cfg),
             )
             while len(hub.report_cache) >= REPORT_CACHE_SIZE:
                 hub.report_cache.pop(next(iter(hub.report_cache)))
@@ -868,27 +985,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             hub.report_lock.release()
 
     @app.get("/score", response_model=ScoreResponse, responses=error_models)
-    def get_score() -> ScoreResponse:
+    def get_score(request: Request) -> ScoreResponse:
         """Every model compared with the hand labels, on the same comments (see score.py).
 
         Without a labels file this says "not available" and shows no numbers.
         """
-        labels_path = settings.labels_path
+        hub = _hub(request)
+        cfg = _active(hub)
+        if hub.active_id != datasets.DEMO_ID:
+            return ScoreResponse(message=SCORE_FOR_ADDED_SET, **_label(cfg))
+        labels_path = cfg.labels_path
         if labels_path is None:
-            return ScoreResponse(**_label(settings))
+            return ScoreResponse(**_label(cfg))
         if not labels_path.is_file():
-            return ScoreResponse(message=SCORE_FILE_MISSING, **_label(settings))
+            return ScoreResponse(message=SCORE_FILE_MISSING, **_label(cfg))
         try:
-            comments = _load_comments(settings)   # only for the mixed-language split
+            comments = _load_comments(cfg)   # only for the mixed-language split
         except ApiError:
             comments = None
         try:
             result = score.score_models(
-                comments, labels_path, synthetic=settings.synthetic, data_dir=settings.data_dir,
-                results_path=settings.results_path, oof_path=settings.oof_path,
+                comments, labels_path, synthetic=cfg.synthetic, data_dir=cfg.data_dir,
+                results_path=cfg.results_path, oof_path=cfg.oof_path,
             )
         except score.ScoreError as err:
-            raise ApiError(422, "score_failed", _safe(err, settings.data_dir)) from None
+            raise ApiError(422, "score_failed", _safe(err, cfg.data_dir)) from None
         return ScoreResponse(
             available=True,
             message="Every model is scored on the same labelled comments. Not real-world accuracy "
@@ -904,13 +1025,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             not_scored=result.not_scored,
             problems={kind: len(ids) for kind, ids in result.problems.items() if ids},
             warnings=result.warnings,
-            **_label(settings),
+            **_label(cfg),
         )
 
     @app.get("/status", response_model=StatusResponse)
-    def get_status() -> StatusResponse:
+    def get_status(request: Request) -> StatusResponse:
         """Is the AI model ready to sort? One plain sentence in `message`."""
-        return build_status(settings)
+        return build_status(_active(_hub(request)))
+
+    @app.get("/datasets", response_model=DatasetsResponse)
+    def list_sets(request: Request) -> DatasetsResponse:
+        """The demo comments and every set that was added, and which one the page is showing."""
+        hub = _hub(request)
+        found = _dataset_infos(hub)
+        return DatasetsResponse(active=hub.active_id, datasets=found)
+
+    def _added(hub: Hub, dataset: datasets.Dataset, stats: dict[str, int]) -> UploadResponse:
+        hub.active_id = dataset.id
+        found = _dataset_infos(hub)
+        return UploadResponse(dataset=next(item for item in found if item.id == dataset.id),
+                              cleaning=stats, datasets=found)
+
+    @app.post("/upload", status_code=201, response_model=UploadResponse, responses=error_models)
+    async def upload(request: Request, name: Annotated[str, Query(min_length=1, max_length=200)],
+                     synthetic: bool, title: Annotated[str | None, Query(max_length=200)] = None) -> UploadResponse:
+        """Add a .csv or .xlsx file (the request body is the file itself). `synthetic` must be said."""
+        hub = _hub(request)
+        _check_origin(request, settings)
+        _no_sort_running(hub)
+        content = await request.body()
+        try:
+            dataset, stats = await run_in_threadpool(
+                datasets.add_file, settings.data_dir, content, name, synthetic=synthetic, title=title)
+        except datasets.DatasetError as err:
+            raise _dataset_error(err, settings.data_dir) from None
+        return _added(hub, dataset, stats)
+
+    @app.post("/paste", status_code=201, response_model=UploadResponse, responses=error_models)
+    async def paste(request: Request, body: PasteRequest) -> UploadResponse:
+        """Add pasted comments: one comment per line, page labels like "Reply" skipped."""
+        hub = _hub(request)
+        _check_origin(request, settings)
+        _no_sort_running(hub)
+        try:
+            dataset, stats = await run_in_threadpool(
+                datasets.add_text, settings.data_dir, body.text, synthetic=body.synthetic, title=body.title)
+        except datasets.DatasetError as err:
+            raise _dataset_error(err, settings.data_dir) from None
+        return _added(hub, dataset, stats)
+
+    @app.post("/datasets/{dataset_id}/activate", response_model=DatasetsResponse, responses=error_models)
+    def activate(request: Request, dataset_id: str) -> DatasetsResponse:
+        """Show another comment set. Not while a sort is running."""
+        hub = _hub(request)
+        _check_origin(request, settings)
+        _no_sort_running(hub)
+        if dataset_id != datasets.DEMO_ID:
+            try:
+                datasets.get_dataset(settings.data_dir, dataset_id)
+            except datasets.DatasetError as err:
+                raise _dataset_error(err, settings.data_dir) from None
+        hub.active_id = dataset_id
+        return DatasetsResponse(active=hub.active_id, datasets=_dataset_infos(hub))
+
+    @app.delete("/datasets/{dataset_id}", response_model=DatasetsResponse, responses=error_models)
+    def delete_set(request: Request, dataset_id: str) -> DatasetsResponse:
+        """Delete a comment set you added (its comments and results). The demo cannot be deleted."""
+        hub = _hub(request)
+        _check_origin(request, settings)
+        _no_sort_running(hub)
+        try:
+            datasets.delete_dataset(settings.data_dir, dataset_id)
+        except datasets.DatasetError as err:
+            raise _dataset_error(err, settings.data_dir) from None
+        hub.report_cache.clear()
+        if hub.active_id == dataset_id:
+            hub.active_id = datasets.DEMO_ID
+        return DatasetsResponse(active=hub.active_id, datasets=_dataset_infos(hub))
 
     _serve_frontend(app, settings.frontend_dir)
 

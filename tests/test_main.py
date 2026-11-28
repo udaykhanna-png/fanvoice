@@ -206,7 +206,9 @@ def test_results_shape_and_hand_counts(client, sorted_data):
     assert set(body) == {
         "synthetic", "banner", "model", "period", "top_n", "sort_state", "group_counts",
         "top_requests", "complaints_per_video", "most_complained", "trend", "topic_trend", "coverage",
+        "topics_note",
     }
+    assert body["topics_note"] is None, "synthetic comments use the plan's keywords, not discovery"
     assert (body["model"], body["period"], body["top_n"], body["sort_state"]) == (E4B, "W", 5, "idle")
 
     groups = {row["group"]: row for row in body["group_counts"]}
@@ -1243,3 +1245,297 @@ def test_open_opens_the_page_in_the_browser_after_a_moment(monkeypatch):
     assert timer.function is main.webbrowser.open and timer.args == ("http://127.0.0.1:9002",)
     assert timer.daemon is True and timer.delay > 0
     assert opened == [] and seen[0]["host"] == "127.0.0.1"
+
+
+# --- Adding your own comments: /upload, /paste, /datasets ---------------------------------------------------------
+
+UPLOAD_ROWS = pd.DataFrame({
+    "commentId": ["u1", "u2", "u3"], "author": ["Upload_Person_One", "Upload_Person_Two", "Upload_Person_Three"],
+    "text": ["Please make a video about kayaks", "The intro felt long, platypus", "Lovely work, thank you"],
+    "likeCount": [5, 1, 0], "publishedAt": ["2026-05-01T10:00:00Z"] * 3, "videoId": ["w1", "w1", "w2"],
+})
+
+
+def upload(client, content: bytes | None = None, name: str = "My Channel.csv", synthetic: str | None = "false", **extra):
+    params = {"name": name, **extra}
+    if synthetic is not None:
+        params["synthetic"] = synthetic
+    body = UPLOAD_ROWS.to_csv(index=False).encode() if content is None else content
+    return client.post("/upload", params=params, content=body, headers={"Content-Type": "application/octet-stream"})
+
+
+def added_id(response) -> str:
+    assert response.status_code == 201, response.text
+    return response.json()["dataset"]["id"]
+
+
+def test_the_demo_is_the_only_set_at_first(client):
+    body = client.get("/datasets").json()
+    assert body["active"] == "demo" and len(body["datasets"]) == 1
+    demo = body["datasets"][0]
+    assert demo["id"] == "demo" and demo["kind"] == "demo" and demo["synthetic"] is True and demo["active"] is True
+    assert "made up" in demo["name"]
+
+
+def test_an_uploaded_file_is_added_cleaned_and_becomes_the_active_set(client, data_dir):
+    response = upload(client)
+    body = response.json()
+    assert response.status_code == 201
+    dataset = body["dataset"]
+    assert dataset["name"] == "My Channel" and dataset["synthetic"] is False and dataset["kind"] == "upload"
+    assert dataset["comments"] == 3 and dataset["active"] is True
+    assert body["cleaning"]["kept"] == 3
+    assert [d["id"] for d in body["datasets"]] == ["demo", dataset["id"]]
+    assert client.get("/datasets").json()["active"] == dataset["id"]
+    assert [p.name for p in (data_dir / "uploads").iterdir()] == [dataset["id"]]
+
+
+def test_no_username_or_comment_text_comes_back_from_an_upload(client):
+    text = upload(client).text
+    for secret in ["Upload_Person_One", "Upload_Person_Two", "Lovely work", "kayaks", "platypus"]:
+        assert secret not in text
+
+
+def test_real_or_synthetic_must_be_said_and_must_be_a_boolean(client, data_dir):
+    assert_error(upload(client, synthetic=None), 422, "invalid_request")
+    assert_error(upload(client, synthetic="maybe"), 422, "invalid_request")
+    assert not (data_dir / "uploads").exists()
+
+
+def test_the_banner_follows_the_set_that_is_showing(client):
+    assert client.get("/sort/status").json()["banner"] == SYNTHETIC_BANNER
+    real = added_id(upload(client, synthetic="false"))
+    status = client.get("/sort/status").json()
+    assert status["synthetic"] is False and status["banner"] is None
+    fake = added_id(upload(client, synthetic="true", name="demo2.csv"))
+    assert client.get("/sort/status").json()["banner"] == SYNTHETIC_BANNER
+    client.post(f"/datasets/{real}/activate")
+    assert client.get("/sort/status").json()["banner"] is None
+    client.post("/datasets/demo/activate")
+    assert client.get("/sort/status").json()["banner"] == SYNTHETIC_BANNER and fake != real
+
+
+@pytest.mark.parametrize("name,content,status,code", [
+    ("notes.txt", b"hello", 422, "bad_file_type"),
+    ("x.csv", b"", 422, "empty_file"),
+    ("x.csv", b"author,likes\nx,1\n", 422, "bad_file"),
+    ("x.csv", b"comment\nfine\nhas, a comma\n", 422, "bad_file"),
+    ("x.xlsx", b"not a spreadsheet", 422, "bad_file"),
+])
+def test_bad_uploads_say_why_and_keep_nothing(client, data_dir, name, content, status, code):
+    error = assert_error(upload(client, content, name=name), status, code)
+    assert ".incoming" not in error["message"]
+    assert not (data_dir / "uploads").exists() or list((data_dir / "uploads").iterdir()) == []
+    assert client.get("/datasets").json()["active"] == "demo"
+
+
+def test_a_file_over_the_size_limit_is_refused_before_it_is_read(client, data_dir, monkeypatch):
+    monkeypatch.setitem(main.BODY_LIMITS, "/upload", 200)
+    assert_error(upload(client, b"text\n" + b"a" * 300), 413, "too_large")
+    assert not (data_dir / "uploads").exists()
+
+
+def test_only_upload_and_paste_take_big_bodies(client, data_dir, sort_model):
+    big = b'{"model": "' + b"x" * 5000 + b'"}'
+    assert_error(client.post("/sort", content=big, headers={"Content-Type": "application/json"}), 413, "too_large")
+
+
+def test_uploads_are_refused_from_another_website(client, data_dir):
+    assert_error(client.post("/upload", params={"name": "x.csv", "synthetic": "false"}, content=b"text\nhi\n",
+                             headers={"Origin": "http://evil.example"}), 403, "origin_not_allowed")
+    assert client.post("/upload", params={"name": "x.csv", "synthetic": "false"}, content=b"text\nhello there\n",
+                       headers={"Origin": HOST}).status_code == 201
+
+
+def test_sorting_an_added_set_uses_its_own_results_and_leaves_the_demo_alone(client, data_dir, sort_model):
+    write_results(data_dir, full_results())
+    demo_before = (data_dir / "results.csv").read_bytes()
+    set_id = added_id(upload(client))
+    status = sort_and_wait(client, {"model": E4B})
+    assert status["state"] == "done" and status["total"] == 3
+    assert (data_dir / "uploads" / set_id / "results.csv").is_file()
+    assert (data_dir / "results.csv").read_bytes() == demo_before
+    assert pd.read_csv(data_dir / "uploads" / set_id / "results.csv", dtype=str)["comment_id"].tolist() == ["u1", "u2", "u3"]
+
+
+def test_results_for_an_added_set_count_only_its_own_comments(client, data_dir, sort_model):
+    sort_model.reply = "complaint"
+    added_id(upload(client))
+    sort_and_wait(client, {"model": E4B})
+    body = client.get("/results").json()
+    assert body["synthetic"] is False and body["banner"] is None
+    assert sum(row["count"] for row in body["group_counts"]) == 3
+    assert next(row for row in body["group_counts"] if row["group"] == "complaint")["count"] == 3
+    assert {row["video_id"] for row in body["complaints_per_video"]} == {"w1", "w2"}
+    client.post("/datasets/demo/activate")
+    assert client.get("/results").status_code == 404            # the demo has no results in this test folder
+
+
+def test_scores_are_not_offered_for_an_added_set(data_dir, sort_model):
+    write_labels_file(data_dir)
+    client = score_client(data_dir)
+    added_id(upload(client))
+    body = client.get("/score").json()
+    assert body["available"] is False and body["scores"] is None and "demo comments" in body["message"]
+
+
+def test_the_labelled_pick_does_not_work_on_an_added_set(data_dir, sort_model):
+    write_labels_file(data_dir)
+    client = score_client(data_dir)
+    added_id(upload(client))
+    assert_error(client.post("/sort", json={"pick": "labelled"}), 422, "no_labels")
+
+
+def test_switching_sets(client, data_dir):
+    first = added_id(upload(client, name="first.csv"))
+    second = added_id(upload(client, name="second.csv"))
+    assert client.get("/datasets").json()["active"] == second
+    body = client.post(f"/datasets/{first}/activate").json()
+    assert body["active"] == first and [d["active"] for d in body["datasets"]].count(True) == 1
+    assert client.post("/datasets/demo/activate").json()["active"] == "demo"
+    assert_error(client.post("/datasets/abcdefabcdef/activate"), 404, "not_found")
+    assert_error(client.post("/datasets/NOT-AN-ID/activate"), 422, "bad_id")
+
+
+def test_deleting_a_set_removes_it_and_returns_to_the_demo(client, data_dir):
+    keep = added_id(upload(client, name="keep.csv"))
+    gone = added_id(upload(client, name="gone.csv"))
+    body = client.delete(f"/datasets/{gone}").json()
+    assert body["active"] == "demo" and [d["id"] for d in body["datasets"]] == ["demo", keep]
+    assert not (data_dir / "uploads" / gone).exists() and (data_dir / "uploads" / keep).is_dir()
+    assert client.delete(f"/datasets/{keep}").json()["datasets"][0]["id"] == "demo"
+    assert_error(client.delete(f"/datasets/{keep}"), 404, "not_found")
+    assert_error(client.delete("/datasets/demo"), 422, "bad_id")
+    assert_error(client.delete("/datasets/NOT-AN-ID"), 422, "bad_id")
+
+
+def test_deleting_or_switching_or_adding_is_refused_while_a_sort_runs(client, data_dir, sort_model):
+    set_id = added_id(upload(client))
+    sort_model.gate = threading.Event()
+    client.post("/sort", json={"model": E4B})
+    assert sort_model.entered.wait(5)
+    try:
+        assert_error(client.delete(f"/datasets/{set_id}"), 409, "sort_running")
+        assert_error(client.post("/datasets/demo/activate"), 409, "sort_running")
+        assert_error(upload(client), 409, "sort_running")
+        assert_error(client.post("/paste", json={"text": "hello", "synthetic": False}), 409, "sort_running")
+    finally:
+        sort_model.gate.set()
+    wait_sort_finished(client)
+    assert (data_dir / "uploads" / set_id).is_dir()
+
+
+def test_deleting_and_switching_from_another_website_is_refused(client, data_dir):
+    set_id = added_id(upload(client))
+    evil = {"Origin": "http://evil.example"}
+    assert_error(client.delete(f"/datasets/{set_id}", headers=evil), 403, "origin_not_allowed")
+    assert_error(client.post("/datasets/demo/activate", headers=evil), 403, "origin_not_allowed")
+    assert (data_dir / "uploads" / set_id).is_dir()
+
+
+def test_pasted_comments_become_a_set(client):
+    response = client.post("/paste", json={"text": "Great video\nReply\n3 days ago\nPlease make one on kayaks\n",
+                                           "synthetic": False, "title": "Pasted from Studio"})
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["dataset"]["name"] == "Pasted from Studio" and body["dataset"]["kind"] == "paste"
+    assert body["dataset"]["comments"] == 2 and body["cleaning"]["skipped_page_lines"] == 2
+    assert client.get("/datasets").json()["active"] == body["dataset"]["id"]
+
+
+@pytest.mark.parametrize("body,status,code", [
+    ({"text": "hello"}, 422, "invalid_request"),                                   # no real-or-synthetic answer
+    ({"text": "hello", "synthetic": "maybe"}, 422, "invalid_request"),
+    ({"text": "hello", "synthetic": False, "extra": 1}, 422, "invalid_request"),
+    ({"text": "Reply\n3 days ago", "synthetic": False}, 422, "no_comments"),
+    ({"text": "", "synthetic": False}, 422, "no_comments"),
+])
+def test_bad_pastes_are_refused(client, data_dir, body, status, code):
+    assert_error(client.post("/paste", json=body), status, code)
+    assert client.get("/datasets").json()["active"] == "demo"
+
+
+def test_added_sets_survive_a_restart_but_the_demo_is_shown_first(client, data_dir, settings):
+    set_id = added_id(upload(client))
+    again = TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+    body = again.get("/datasets").json()
+    assert body["active"] == "demo" and [d["id"] for d in body["datasets"]] == ["demo", set_id]
+
+
+def test_a_set_deleted_by_hand_sends_the_page_back_to_the_demo(client, data_dir):
+    import shutil
+    set_id = added_id(upload(client))
+    shutil.rmtree(data_dir / "uploads" / set_id)
+    assert client.get("/datasets").json()["active"] == "demo"
+    assert client.get("/sort/status").json()["synthetic"] is True
+
+
+def test_the_report_is_not_shared_between_sets(client, data_dir, sort_model, report_model):
+    write_results(data_dir, full_results())
+    first = client.get("/report", params={"model": E4B})
+    assert first.status_code == 200 and first.json()["synthetic"] is True
+    calls = len(report_model.calls)
+    added_id(upload(client))
+    sort_and_wait(client, {"model": E4B})
+    # The same words about the demo's numbers are checked against the NEW set's tables and refused: the
+    # demo's report was not handed back for the other set.
+    second = client.get("/report", params={"model": E4B})
+    assert_error(second, 502, "report_numbers_rejected")
+    assert len(report_model.calls) == calls + 1
+
+
+def test_the_status_check_follows_the_set_in_use(client, monkeypatch):
+    server_has(monkeypatch, [E4B])
+    assert client.get("/status").json()["comments_file"] == "comments.csv"
+    added_id(upload(client))
+    body = client.get("/status").json()
+    assert body["comments_file_found"] is True and body["synthetic"] is False and body["can_sort"] is True
+
+
+# --- Topics for comments that have no keyword list ----------------------------------------------------------
+
+KAYAK_REQUESTS = [
+    "Please make a video on kayak fishing", "Kayak fishing tutorial next please", "can you do kayak repair",
+    "Please do a video on camping gear", "camping gear review please", "make one on baking bread",
+    "Lovely work, thank you", "The intro felt long",
+]
+
+
+def kayak_upload(client, sort_model):
+    rows = pd.DataFrame({"comment": KAYAK_REQUESTS})
+    added_id(upload(client, rows.to_csv(index=False).encode(), name="kayaks.csv"))
+    sort_model.reply = "content request"
+    sort_and_wait(client, {"model": E4B})
+
+
+def test_real_comments_get_topics_found_from_their_own_requests(client, data_dir, sort_model, monkeypatch):
+    monkeypatch.setattr(main.counts, "TOPIC_KEYWORDS", {})
+    kayak_upload(client, sort_model)
+    body = client.get("/results").json()
+    assert body["synthetic"] is False and body["topics_note"] == main.AUTO_TOPICS_NOTE
+    assert [(row["topic"], row["comments"]) for row in body["top_requests"]] == [
+        ("kayak", 3), ("camping gear", 2), ("kayak fishing", 2)]
+
+
+def test_the_synthetic_plans_keywords_are_not_used_for_real_comments(client, data_dir, sort_model):
+    # counts.TOPIC_KEYWORDS still holds the fictional channel's topics here (system design, react, ...).
+    kayak_upload(client, sort_model)
+    topics = {row["topic"] for row in client.get("/results").json()["top_requests"]}
+    assert topics and not topics & {"system design", "react", "rust", "linux", "kubernetes", "flutter", "excel"}
+
+
+def test_a_keyword_list_someone_wrote_for_real_comments_is_used_instead(client, data_dir, sort_model, monkeypatch):
+    monkeypatch.setattr(main.counts, "TOPIC_KEYWORDS", {"boats": ["kayak"]})
+    kayak_upload(client, sort_model)
+    body = client.get("/results").json()
+    assert [row["topic"] for row in body["top_requests"]] == ["boats"] and body["topics_note"] is None
+
+
+def test_when_no_topic_is_shared_the_page_is_told_why(client, data_dir, sort_model, monkeypatch):
+    monkeypatch.setattr(main.counts, "TOPIC_KEYWORDS", {})
+    rows = pd.DataFrame({"comment": ["Please make a video on gardening", "do one on welding", "teach astronomy"]})
+    added_id(upload(client, rows.to_csv(index=False).encode(), name="few.csv"))
+    sort_model.reply = "content request"
+    sort_and_wait(client, {"model": E4B})
+    body = client.get("/results").json()
+    assert body["top_requests"] == [] and body["topics_note"] == main.NO_TOPICS_NOTE

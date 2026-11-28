@@ -42,7 +42,8 @@ Folders: `backend/ml/` holds the classical ML files (built before the AI part). 
 | `backend/report.py` | AI writes the report from counted tables only, numbers checked |
 | `backend/score.py` | Compare every model (Gemma e4b, e2b, logreg, XGBoost) with the hand labels, human agreement |
 | `backend/synth.py` | Make synthetic test comments with planted answers |
-| `backend/main.py` | API routes: `/sort`, `/results`, `/score`, `/report` |
+| `backend/datasets.py` | Comment sets added through the page: cleaned copy only, own results file, real or synthetic always said |
+| `backend/main.py` | API routes: `/sort`, `/results`, `/score`, `/report`, `/status`, `/datasets`, `/upload`, `/paste`; also serves the page |
 | `frontend/` | `index.html`, `app.js`, `style.css`: show results with Chart.js, nothing else |
 
 ## Groups (fixed: do not add, rename or remove without asking)
@@ -180,7 +181,7 @@ Steps 7–9 need the hand-labelled comments. Until the 300 labels exist, test th
 
 ## Current status
 
-- [x] Build steps 1–13 built and tested (`backend/`, `frontend/`, 706 tests). The page is checked by hand in a browser, not by JS tests.
+- [x] Build steps 1–13 built and tested (`backend/`, `frontend/`, 862 tests). The page is checked by hand in a browser, not by JS tests.
 - [ ] Hand labels (`data/labels.csv`) do not exist yet: train, predict and score have only run on tiny fake data
 
 - [x] Repo, `.venv` and `requirements.txt` set up

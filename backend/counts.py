@@ -9,6 +9,8 @@ reason, in the "coverage" table.
 
 Content requests are grouped into topics by keywords (open decision 2, settled:
 keyword topics). The keyword list is data: TOPIC_KEYWORDS below, or pass your own.
+For comments that have no keyword list (a real channel), discover_topics() builds one
+from the words people use most in their content requests. It is plain counting, no AI.
 """
 
 import re
@@ -51,6 +53,28 @@ TOPIC_KEYWORDS: dict[str, list[str]] = {
     "flutter": ["flutter"],
     "excel": ["excel", "spreadsheet"],
 }
+
+# Words that never name a topic: grammar, polite requests and the words around "make a video on ...".
+# English, plus romanised Hindi (Hinglish). Data, so the BBA partner can extend it.
+TOPIC_STOPWORDS: frozenset[str] = frozenset("""
+a an the and or but if so as at by for from in into of on onto to with without about around over under after
+before again also just only very really too more most much many some any all each every other another such
+is are was were be been being am do does did done doing have has had having can could would should will shall may
+might must need needs want wants wanted like love loved please pls plz plss kindly sir mam madam bro bhai bhaiya
+brother yaar dude guys guy anyone someone everyone you your yours yourself we us our i me my mine he she they them
+their it its this that these those here there what which who whom whose when where why how now then than thanks
+thank thx great good nice best awesome amazing cool super wow make making made create creating cover covering
+covered video videos vid vids next topic topics tutorial tutorials series part parts full complete detailed detail
+explain explaining explanation explained show showing teach teaching tell make request requests suggest suggestion
+channel episode episodes content one two three get got give know learn learning use using try trying let lets
+ek ka ki ke ko pe par se me mein hai hain ho tha thi the kya kab kaise kyun aur bhi nahi nhi karo kro kijiye karna
+banao banaiye bana banado banana dedo dijiye chahiye chahie mujhe hume humein aap tum tumhare apne iske uske isko
+user next soon again ever never always still yet already maybe sometime sometimes time times day days week weeks
+""".split())
+MAX_DISCOVERED_TOPICS: int = 25
+MIN_TOPIC_COMMENTS: int = 2
+_BREAKS = re.compile(r"[,;:!?()\[\]\n]|\.(?=\s|$)")
+_WORD = re.compile(r"^[a-z0-9][a-z0-9+#.\-]*$")
 
 # "W" = weeks starting on Monday, "M" = calendar months.
 PERIODS: dict[str, str] = {"W": "W-SUN", "M": "M"}
@@ -121,6 +145,61 @@ def build_counts(comments: pd.DataFrame, results: pd.DataFrame, model: str,
             {"item": list(coverage), "count": [int(v) for v in coverage.values()]}
         ),
     }
+
+
+def discover_topics(comments: pd.DataFrame, results: pd.DataFrame, model: str,
+                    max_topics: int = MAX_DISCOVERED_TOPICS,
+                    min_comments: int = MIN_TOPIC_COMMENTS) -> dict[str, list[str]]:
+    """Topics found in the content requests themselves: the words and word pairs several people used.
+
+    For comments with no keyword list. A word or a pair of neighbouring words counts once per comment;
+    grammar and "please make a video on" style words are ignored (TOPIC_STOPWORDS); a word that is only
+    ever part of a frequent pair is dropped in favour of the pair. Returns {topic: [keyword]} in the
+    form build_counts takes, most common first. It is rough: a person should read it.
+    """
+    _check_columns(comments, COMMENT_COLUMNS, "The comment table")
+    _check_columns(results, RESULT_COLUMNS, "The results table")
+    if isinstance(min_comments, bool) or not isinstance(min_comments, int) or min_comments < 1:
+        raise ValueError(f"min_comments must be a whole number of 1 or more. Got {min_comments!r}.")
+    if isinstance(max_topics, bool) or not isinstance(max_topics, int) or max_topics < 1:
+        raise ValueError(f"max_topics must be a whole number of 1 or more. Got {max_topics!r}.")
+    table, _ = _join(comments, results, str(model).strip())
+    requests = table.loc[table["group"] == REQUEST_GROUP, "text"]
+
+    word_counts: dict[str, int] = {}
+    pair_counts: dict[str, int] = {}
+    for text in requests:
+        words: set[str] = set()
+        pairs: set[str] = set()
+        for segment in _BREAKS.split(str(text).lower()):
+            previous: str | None = None
+            for raw in segment.split():
+                token = raw.strip("\"'`*_-.")
+                keep = (bool(_WORD.match(token)) and token not in TOPIC_STOPWORDS
+                        and (len(token) >= 3 or any(ch in token for ch in "0123456789+#")))
+                if not keep:
+                    previous = None
+                    continue
+                words.add(token)
+                if previous is not None:
+                    pairs.add(f"{previous} {token}")
+                previous = token
+        for word in words:
+            word_counts[word] = word_counts.get(word, 0) + 1
+        for pair in pairs:
+            pair_counts[pair] = pair_counts.get(pair, 0) + 1
+
+    frequent_pairs = {pair: n for pair, n in pair_counts.items() if n >= min_comments}
+    chosen: dict[str, int] = dict(frequent_pairs)
+    for word, n in word_counts.items():
+        if n < min_comments:
+            continue
+        inside = [pn for pair, pn in frequent_pairs.items() if word in pair.split()]
+        if any(pn >= 0.7 * n for pn in inside):
+            continue
+        chosen[word] = n
+    ranked = sorted(chosen.items(), key=lambda item: (-item[1], item[0]))[:max_topics]
+    return {topic: [topic] for topic, _ in ranked}
 
 
 def _check_columns(df: pd.DataFrame, needed: list[str], name: str) -> None:

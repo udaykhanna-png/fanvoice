@@ -517,3 +517,100 @@ def test_counts_never_prints():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert "print" not in calls
+
+
+# --- discover_topics: topics for comments that have no keyword list ----------------------------------------
+# Hand-made content requests (the group is set by hand, as the sorter would):
+#   r1 "Please make a video on kayak fishing"        r4 "Please do a video on camping gear"
+#   r2 "Kayak fishing tutorial next please"          r5 "camping gear review please"
+#   r3 "can you do kayak repair"                     r6 "make one on baking bread"
+# and praise that mentions kayak (not a request, so not counted).
+# Words that are not stop words: kayak (r1 r2 r3 = 3), fishing (r1 r2 = 2), camping (r4 r5 = 2),
+# gear (r4 r5 = 2), repair, review, baking, bread (1 each). Pairs: "kayak fishing" (r1 r2 = 2),
+# "camping gear" (r4 r5 = 2). "fishing" is always inside "kayak fishing", so it is dropped for the pair;
+# "kayak" appears in 3 comments and the pair in 2 (2 < 0.7 x 3 is false: 2 >= 2.1 is false), so "kayak" stays.
+TOPIC_ROWS = [
+    ("r1", "Please make a video on kayak fishing", REQUEST_GROUP), ("r2", "Kayak fishing tutorial next please", REQUEST_GROUP),
+    ("r3", "can you do kayak repair", REQUEST_GROUP), ("r4", "Please do a video on camping gear", REQUEST_GROUP),
+    ("r5", "camping gear review please", REQUEST_GROUP), ("r6", "make one on baking bread", REQUEST_GROUP),
+    ("p1", "Loved the kayak one, kayak kayak", "praise"), ("p2", "my kayak is great", "praise"),
+]
+
+
+def topic_tables(rows=TOPIC_ROWS, model: str = MODEL):
+    comments = pd.DataFrame({
+        "comment_id": [r[0] for r in rows], "video_id": "v1", "video_title": "t",
+        "published_at": "2026-01-05", "text": [r[1] for r in rows], "like_count": 1, "is_mixed_language": False,
+    })
+    results = pd.DataFrame({"comment_id": [r[0] for r in rows], "group": [r[2] for r in rows], "model": model})
+    return comments, results
+
+
+def test_topics_are_the_words_and_pairs_several_requests_share():
+    found = counts.discover_topics(*topic_tables(), MODEL)
+    assert found == {"kayak": ["kayak"], "camping gear": ["camping gear"], "kayak fishing": ["kayak fishing"]}
+    assert list(found) == ["kayak", "camping gear", "kayak fishing"]          # most common first, then by name
+
+
+def test_praise_that_mentions_a_topic_does_not_make_it_a_topic():
+    rows = [r for r in TOPIC_ROWS if r[0] in {"r6", "p1", "p2"}]
+    assert counts.discover_topics(*topic_tables(rows), MODEL) == {}            # kayak is only in praise
+
+
+def test_the_discovered_topics_feed_build_counts_with_hand_numbers():
+    comments, results = topic_tables()
+    topics = counts.discover_topics(comments, results, MODEL)
+    top = counts.build_counts(comments, results, MODEL, topics=topics)["top_requests"]
+    assert top["topic"].tolist() == ["kayak", "camping gear", "kayak fishing"]
+    assert top["comments"].tolist() == [3, 2, 2]
+
+
+def test_min_comments_and_max_topics_are_respected():
+    comments, results = topic_tables()
+    assert list(counts.discover_topics(comments, results, MODEL, min_comments=3)) == ["kayak"]
+    assert list(counts.discover_topics(comments, results, MODEL, max_topics=1)) == ["kayak"]
+    assert "baking bread" in counts.discover_topics(comments, results, MODEL, min_comments=1)
+
+
+def test_only_the_chosen_models_requests_are_used():
+    comments, results = topic_tables()
+    other = results.assign(model="gemma4:e2b", group="praise")
+    both = pd.concat([results, other])
+    assert counts.discover_topics(comments, both, MODEL) == counts.discover_topics(comments, results, MODEL)
+    assert counts.discover_topics(comments, both, "gemma4:e2b") == {}            # that model sorted no requests
+    with pytest.raises(ValueError, match="No results for model"):
+        counts.discover_topics(comments, results, "gemma4:e2b")
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Please make a video on kubernetes", {"kubernetes"}),
+    ("bhai ek video banao kubernetes pe", {"kubernetes"}),
+    ("Could you cover k8s, and C++ too?", {"k8s", "c++"}),
+    ("node.js. next please", {"node.js"}),
+])
+def test_odd_words_hinglish_and_punctuation(text, expected):
+    rows = [("a", text, REQUEST_GROUP), ("b", text, REQUEST_GROUP)]
+    assert {k for k in counts.discover_topics(*topic_tables(rows), MODEL) if " " not in k} == expected
+
+
+def test_words_separated_by_a_comma_are_not_a_pair():
+    rows = [("a", "do kayak, fishing please", REQUEST_GROUP), ("b", "kayak, fishing next", REQUEST_GROUP)]
+    assert set(counts.discover_topics(*topic_tables(rows), MODEL)) == {"kayak", "fishing"}
+
+
+def test_discovery_is_the_same_every_time_and_never_returns_text_of_one_comment():
+    comments, results = topic_tables()
+    assert counts.discover_topics(comments, results, MODEL) == counts.discover_topics(comments, results, MODEL)
+    assert all(len(keywords) == 1 and keywords[0] == topic for topic, keywords in counts.discover_topics(comments, results, MODEL).items())
+
+
+@pytest.mark.parametrize("kwargs", [{"min_comments": 0}, {"min_comments": True}, {"max_topics": 0}, {"max_topics": 2.5}])
+def test_discovery_rejects_bad_settings(kwargs):
+    with pytest.raises(ValueError):
+        counts.discover_topics(*topic_tables(), MODEL, **kwargs)
+
+
+def test_discovery_needs_the_usual_columns():
+    comments, results = topic_tables()
+    with pytest.raises(ValueError, match="missing column"):
+        counts.discover_topics(comments.drop(columns=["text"]), results, MODEL)

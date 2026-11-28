@@ -25,6 +25,48 @@
   </header>
   <p id="model-note" class="warns" role="status" hidden></p>
 
+  <section id="start" class="panel" aria-labelledby="start-title">
+    <h2 id="start-title">Your comments</h2>
+    <div class="set-row">
+      <label>Working on
+        <select id="set-select"></select>
+      </label>
+      <button id="set-delete" type="button" class="ghost danger" hidden>Delete this set</button>
+    </div>
+    <div id="set-state" class="state" role="status"></div>
+    <details id="add-panel" class="add">
+      <summary>Add your own comments</summary>
+      <fieldset class="choice">
+        <legend>These comments are</legend>
+        <label><input type="radio" name="realness" value="real"> Real comments from my channel</label>
+        <label><input type="radio" name="realness" value="synthetic"> Made-up demo comments</label>
+      </fieldset>
+      <div class="add-grid">
+        <div id="drop-zone" class="dropzone">
+          <p>Drop a <code>.csv</code> or <code>.xlsx</code> file here, or</p>
+          <label class="filebtn">Choose a file<input id="file-input" type="file" accept=".csv,.xlsx"></label>
+          <p id="file-name" class="note"></p>
+        </div>
+        <div class="paste">
+          <label for="paste-box">Or paste comments, one per line</label>
+          <textarea id="paste-box" rows="6" placeholder="Paste the comments here"></textarea>
+        </div>
+      </div>
+      <div class="actions"><button id="add-button" type="button" class="primary" disabled>Add comments</button></div>
+      <div id="add-state" class="state" role="status"></div>
+      <details class="help">
+        <summary>How do I get my comments into a file?</summary>
+        <p>YouTube Studio and Instagram have no official button that exports the comments on your videos or posts to a file. Three ways that work:</p>
+        <ol>
+          <li><b>Copy and paste.</b> Copy the comments from the page and paste them into the box above. Each line becomes one comment. Lines that are only <code>Reply</code>, a like count, a time such as “3 days ago”, or an @name are skipped. A comment that runs over several lines becomes several comments.</li>
+          <li><b>A spreadsheet.</b> Paste the comments into Google Sheets or Excel, one per row, type <code>text</code> in the cell above them, and download as CSV UTF-8. Then drop the file here.</li>
+          <li><b>An export tool.</b> Some browser extensions export comments to CSV or Excel. Other companies make them, so check what they collect before you install one.</li>
+        </ol>
+        <p>Your comments stay on this computer. FanVoice removes name columns and @mentions, but it cannot catch a name typed inside a comment, so look over pasted text before you add it.</p>
+      </details>
+    </details>
+  </section>
+
   <section class="controls" aria-label="Controls">
     <label>Show results from
       <select id="model-select"></select>
@@ -61,6 +103,7 @@
   <main>
     <section id="hero" class="block" aria-labelledby="hero-title">
       <h2 id="hero-title">Make this next</h2>
+      <p id="topics-note" class="note" hidden></p>
       <div class="state" data-state></div>
       <div class="hero-grid" data-body></div>
     </section>
@@ -100,7 +143,10 @@
     <section id="report" class="block" aria-labelledby="report-title">
       <h2 id="report-title">Creator brief</h2>
       <p class="note">Written by the local AI from the counted numbers only. Every number is checked against the tables, but a person should still read it.</p>
-      <div class="actions"><button id="report-button" type="button" class="primary">Write the brief</button></div>
+      <div class="actions">
+        <button id="report-button" type="button" class="primary">Write the brief</button>
+        <button id="download-button" type="button" class="ghost" hidden>Download the brief</button>
+      </div>
       <div class="state" data-state></div>
       <article class="brief" data-body></article>
     </section>

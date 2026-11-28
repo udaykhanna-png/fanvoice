@@ -4,7 +4,8 @@
  * any AI, hold a key, or put API text into the page as HTML. All text goes in through textContent.
  * The only arithmetic is for display: number formatting, bar widths, colour strength, count-up.
  *
- * Routes used: POST /sort, GET /sort/status, GET /results, GET /report, GET /score, GET /status.
+ * Routes used: POST /sort, GET /sort/status, GET /results, GET /report, GET /score, GET /status, GET /datasets,
+ * POST /datasets/<id>/activate, DELETE /datasets/<id>, POST /upload, POST /paste.
  */
 "use strict";
 
@@ -43,6 +44,10 @@
   let retryTimer = null;
   let busyRefresh = false;
   let pollsSinceRefresh = 0;
+  let datasetList = [];
+  let pickedFile = null;
+  let busyAdd = false;
+  let lastReport = null;
 
   // ---------- small helpers ----------
 
@@ -254,10 +259,18 @@
   }
 
   function drawChart(id, config) {
-    if (charts[id]) charts[id].destroy();
+    // A redraw (new set, live refresh while sorting) stops the old chart's animation first, and does not
+    // animate again: destroying a chart in the middle of an animation threw an error in the console.
+    const redraw = Boolean(charts[id]);
+    if (redraw) {
+      charts[id].stop();
+      charts[id].destroy();
+      delete charts[id];
+    }
     const canvas = document.getElementById(id);
     if (!chartDefaults() || !canvas) return;
-    charts[id] = new Chart(canvas, config);
+    const options = redraw ? Object.assign({}, config.options, { animation: false }) : config.options;
+    charts[id] = new Chart(canvas, Object.assign({}, config, { options }));
   }
 
   const centerText = {
@@ -287,6 +300,9 @@
 
   function renderHero(data) {
     const rows = data.top_requests || [];
+    const note = document.getElementById("topics-note");
+    note.textContent = data.topics_note || "";
+    note.hidden = !data.topics_note;
     if (!rows.length) {
       showState("hero", "", "No content requests were found yet. When fans ask for a topic, the most wanted one shows up here.");
       return;
@@ -500,6 +516,8 @@
   // ---------- the creator brief ----------
 
   function renderReport(data) {
+    lastReport = data;
+    document.getElementById("download-button").hidden = false;
     const parts = showBody("report");
     clear(parts.body);
     const paper = el("div", { class: "paper" });
@@ -794,6 +812,175 @@
     }
   }
 
+  // ---------- comment sets: choose, add, delete ----------
+
+  function say(id, kind, message) {
+    const box = document.getElementById(id);
+    box.className = message ? "state " + kind : "state";
+    box.textContent = message || "";
+  }
+
+  function resetReport() {
+    lastReport = null;
+    document.getElementById("download-button").hidden = true;
+    showState("report", "", "Click “Write the brief” to turn the counted numbers into a short report.");
+  }
+
+  function renderDatasets(data) {
+    datasetList = data.datasets || [];
+    const select = document.getElementById("set-select");
+    clear(select);
+    for (const item of datasetList) {
+      const made = item.synthetic && item.kind !== "demo" ? " (made up)" : "";
+      const size = item.comments ? " · " + fmtInt(item.comments) + " comments" : "";
+      const option = el("option", { value: item.id, text: item.name + made + size });
+      if (item.id === data.active) option.selected = true;
+      select.append(option);
+    }
+    document.getElementById("set-delete").hidden = data.active === "demo";
+  }
+
+  async function loadDatasets() {
+    try {
+      renderDatasets(await api("/datasets"));
+    } catch (problem) {
+      if (problem.code === "offline") throw problem;
+    }
+  }
+
+  async function switchSet() {
+    const id = $("#set-select").value;
+    say("set-state", "", "");
+    try {
+      renderDatasets(await api("/datasets/" + encodeURIComponent(id) + "/activate", { method: "POST" }));
+      resetReport();
+      await refreshAll();
+    } catch (problem) {
+      say("set-state", "error", problem.message);
+      await loadDatasets();
+    }
+  }
+
+  async function deleteSet() {
+    const current = datasetList.find((item) => item.active);
+    if (!current || current.kind === "demo") return;
+    const question = "Delete “" + current.name + "”? Its comments and results are removed from this computer. This cannot be undone.";
+    if (!window.confirm(question)) return;
+    try {
+      renderDatasets(await api("/datasets/" + encodeURIComponent(current.id), { method: "DELETE" }));
+      resetReport();
+      say("set-state", "", "Deleted “" + current.name + "”.");
+      await refreshAll();
+    } catch (problem) {
+      say("set-state", "error", problem.message);
+    }
+  }
+
+  function addReady() {
+    const chosen = document.querySelector('input[name="realness"]:checked');
+    const hasText = $("#paste-box").value.trim().length > 0;
+    document.getElementById("add-button").disabled = busyAdd || !chosen || !(pickedFile || hasText);
+  }
+
+  function pickFile(file) {
+    pickedFile = file || null;
+    document.getElementById("file-name").textContent = file ? file.name + " · " + Math.max(1, Math.round(file.size / 1024)) + " KB" : "";
+    if (file) $("#paste-box").value = "";
+    if (!file) $("#file-input").value = "";
+    addReady();
+  }
+
+  function leftOut(cleaning) {
+    const kinds = [
+      ["dropped_duplicates", "duplicates"],
+      ["dropped_empty", "empty"],
+      ["dropped_emoji_only", "emoji-only"],
+      ["skipped_page_lines", "page labels such as Reply"],
+    ];
+    const parts = kinds.filter(([key]) => cleaning[key]).map(([key, label]) => fmtInt(cleaning[key]) + " " + label);
+    return parts.length ? " Left out: " + parts.join(", ") + "." : "";
+  }
+
+  async function addComments() {
+    const chosen = document.querySelector('input[name="realness"]:checked');
+    if (!chosen || busyAdd) return;
+    const synthetic = chosen.value === "synthetic";
+    busyAdd = true;
+    addReady();
+    say("add-state", "loading", "Adding your comments…");
+    try {
+      let result;
+      if (pickedFile) {
+        const query = new URLSearchParams({ name: pickedFile.name, synthetic: String(synthetic) });
+        result = await api("/upload?" + query.toString(), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: pickedFile });
+      } else {
+        result = await api("/paste", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: $("#paste-box").value, synthetic }) });
+      }
+      const added = result.dataset;
+      renderDatasets({ active: added.id, datasets: result.datasets });
+      pickFile(null);
+      $("#paste-box").value = "";
+      resetReport();
+      say("add-state", "", "Added “" + added.name + "”: " + fmtInt(added.comments) + " comments kept." + leftOut(result.cleaning) + " Now choose how many and click Sort comments.");
+      await refreshAll();
+    } catch (problem) {
+      say("add-state", "error", problem.message);
+    } finally {
+      busyAdd = false;
+      addReady();
+    }
+  }
+
+  function downloadBrief() {
+    if (!lastReport) return;
+    const current = datasetList.find((item) => item.active);
+    const lines = ["# FanVoice brief", ""];
+    if (lastReport.synthetic) lines.push("> " + (lastReport.banner || "Synthetic data: not real-world results."), "");
+    if (current) lines.push("Comments: " + current.name, "");
+    for (const raw of String(lastReport.text).split("\n")) {
+      const line = raw.trim();
+      lines.push(!line || line.startsWith("- ") ? line : "## " + line);
+    }
+    lines.push("", "---", "", lastReport.check_note, "", "Sorted by " + lastReport.model + ", written by " + lastReport.writer_model + ".");
+    const blob = new Blob([lines.join("\n") + "\n"], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = el("a", { href: url, download: "fanvoice-brief.md" });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function wireAdding() {
+    const zone = document.getElementById("drop-zone");
+    for (const name of ["dragenter", "dragover"]) {
+      zone.addEventListener(name, (event) => {
+        event.preventDefault();
+        zone.classList.add("over");
+      });
+    }
+    for (const name of ["dragleave", "drop"]) {
+      zone.addEventListener(name, (event) => {
+        event.preventDefault();
+        zone.classList.remove("over");
+      });
+    }
+    zone.addEventListener("drop", (event) => {
+      const file = event.dataTransfer && event.dataTransfer.files ? event.dataTransfer.files[0] : null;
+      if (file) pickFile(file);
+    });
+    document.getElementById("file-input").addEventListener("change", (event) => pickFile(event.target.files[0]));
+    document.getElementById("paste-box").addEventListener("input", () => {
+      if ($("#paste-box").value && pickedFile) pickFile(null);
+      addReady();
+    });
+    for (const radio of document.querySelectorAll('input[name="realness"]')) radio.addEventListener("change", addReady);
+    document.getElementById("add-button").addEventListener("click", addComments);
+    document.getElementById("set-select").addEventListener("change", switchSet);
+    document.getElementById("set-delete").addEventListener("click", deleteSet);
+    document.getElementById("download-button").addEventListener("click", downloadBrief);
+  }
+
   // ---------- starting up ----------
 
   async function refreshResultsAndScores() {
@@ -824,7 +1011,7 @@
       applyLabel(status);
       sortUi(status);
       if (status.state === "running") sortTimer = setTimeout(pollSort, 1000);
-      await Promise.all([loadModelStatus(), refreshResultsAndScores()]);
+      await Promise.all([loadModelStatus(), loadDatasets(), refreshResultsAndScores()]);
     } catch (problem) {
       if (problem.code === "offline") goOffline();
       else setBackend(false, problem.message);
@@ -853,6 +1040,7 @@
     document.getElementById("refresh-button").addEventListener("click", refreshAll);
     document.getElementById("sort-button").addEventListener("click", startSort);
     document.getElementById("report-button").addEventListener("click", writeReport);
+    wireAdding();
     showState("report", "", "Click “Write the brief” to turn the counted numbers into a short report.");
     refreshAll();
   }

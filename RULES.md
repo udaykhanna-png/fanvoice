@@ -131,6 +131,7 @@
 - Count complaints per video and show the most complained-about videos.
 - Weekly or monthly trends over the date range.
 - Pure pandas. No AI.
+- **(added)** `discover_topics`: for comments with no keyword list (a real channel), find topics from the content requests themselves: words and word pairs that at least two requests share, counted once per request, grammar and "please make a video on" words ignored (`TOPIC_STOPWORDS`, English and romanised Hindi), a word that only ever sits inside a frequent pair is dropped for the pair, most common first, at most 25. It is plain counting, and rough: the page says so. Synthetic comments keep using the plan's keyword list. Real comments use a keyword list only if someone replaced the synthetic one in `TOPIC_KEYWORDS`.
 
 **Never**
 - Call `ai.py` or `sorter.py`.
@@ -294,6 +295,8 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 - **(added)** `POST /sort` can pick the comments: `pick` is `first` (default), `random` (needs `limit`; same sample every time, fixed seed) or `labelled` (only comments that have a row in the hand labels file; read through `score.py`, which refuses the answer key; never changes the labels). Sorting a sample does not edit the labels and is not a "look at the AI's answers" step.
 - **(added)** Serve the page: `GET /` and one exact `GET` route for each `.html`, `.js`, `.css` and `.md` file inside `frontend/` (no catch-all, no folder listing, no hidden files, no symlinks, never `data/`). The page and the API then share one address, `http://127.0.0.1:8000`; a `POST /sort` is accepted from that same address or from the old `:8080` page.
 - **(added)** Setting `FANVOICE_SORT_WORKERS` (default 1, see the sorter section).
+- **(added)** Comment sets: `GET /datasets`, `POST /upload?name=...&synthetic=true|false` (the body is the file), `POST /paste` (JSON), `POST /datasets/<id>/activate`, `DELETE /datasets/<id>`. Everything else (`/sort`, `/results`, `/report`, `/status`, `/score`) works on the set that is active, which is the demo after every restart. Adding, switching or deleting is refused (409) while a sort runs. These routes accept a request only from the page's own address (or the old `:8080` page, except `DELETE`, which CORS does not allow). `/upload` and `/paste` take bigger bodies than the 4 KB of the other routes, each with its own limit. The old rule "never take a file from a request" is now: **never take a path**; the bytes go through `datasets.py`.
+- **(added)** `GET /results` says in `topics_note` when the topics were found automatically (see `counts.py`).
 - **(added)** `python -m backend.main --open` opens the page in the browser. `start.command` (double-click on a Mac) does the same.
 - `GET /results` returns the counted tables from `counts.py`: group counts, top requests, complaints per video, trend.
 - Input and output checked with Pydantic models.
@@ -316,6 +319,7 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 
 **Allowed**
 - Call the backend routes (including **(added)** `GET /status`, to show whether the AI model is ready, and a "How many" menu that sends `pick` and `limit` to `POST /sort`).
+- **(added)** Add comments (drop a file, or paste), choose which set to work on, delete a set (after asking, and saying it cannot be undone), and download the brief as a `.md` file (with the synthetic banner when the set is synthetic, and the check note). The page sends the file as it is and never reads the comments itself. A "How do I get my comments into a file?" box says there is no official export button and what the options are; it must only say things that were checked.
 - **(added)** While a sort runs, refresh the numbers every few seconds from what is saved so far. A refresh never replaces what is shown with an error.
 - Show tables and charts using Chart.js, kept as a pinned copy inside `frontend/` so the page works offline.
 - **(added)** Show a clear "Synthetic data" banner while synthetic data is in use.
@@ -329,6 +333,49 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 **Output:** the page.
 
 **Tests:** the page shows an error message when the backend is off.
+
+---
+
+## `backend/datasets.py` **(added)**
+
+**Job:** Hold the comment sets a person adds through the page, next to the demo comments.
+
+**Allowed**
+- Add a set from the **bytes** of a `.csv` or `.xlsx` file (`POST /upload`), or from pasted text (`POST /paste`, one comment per line; lines that are only `Reply`, a like count, a time such as "3 days ago" or an @name are skipped and counted).
+- Write the bytes to a temporary file inside `data/uploads/`, let `collector.py` clean them, delete the temporary file, and keep only the **cleaned** copy: `data/uploads/<12 hex characters>/comments.csv` (no usernames, no other columns), `results.csv` (that set's own sorted answers) and `meta.json` (display name, real or synthetic, where it came from, counts).
+- List the sets, and delete one set's folder (`DELETE /datasets/<id>`). The demo comments cannot be deleted.
+- Limits: 10 MB per file (an `.xlsx` may not unpack to more than 100 MB), 1,000,000 pasted characters, 50,000 comments, 20 sets.
+
+**Never**
+- Keep a raw upload, or a username.
+- Take a path from the caller. A file name is only used for its ending (`.csv` or `.xlsx`) and, cleaned to letters, digits, spaces, dots and dashes, as the display name. Ids must match `^[0-9a-f]{12}$`; a symlink is never followed.
+- Accept a set without being told whether it is **real or synthetic**. There is no default, and the banner follows the set that is showing (global rule 13).
+- Share results between sets: each set has its own `results.csv`, so comment ids never mix. Sets added through the page are never scored (nobody has labelled them), and the labelled pick of `POST /sort` works only on the demo comments.
+- Touch the network or the model, or put comment text in an error message.
+- Be committed to git: `data/uploads/` is in `.gitignore`.
+
+**Tests:** hand-made files in `tmp_path`; usernames never stored; the temporary file is gone after a success and after every failure; bad types, empty, binary, fake `.xlsx`, zip-bomb, too big, too many comments, too many sets; path-like names; real-or-synthetic required; deleting stays inside `data/uploads/`; pasted-line rules.
+
+---
+
+## `backend/labelsheet.py` and `backend/labelmerge.py` **(added)**
+
+**Job:** Make the blank label sheets for the two human labellers, then merge their finished sheets into the frozen `data/labels.csv`. Run by hand, not by the API.
+
+**Allowed**
+- `labelsheet.py`: pick a fixed random sample (seed 42) of cleaned comments and write one `.xlsx` per labeller into `data/labelling/`, with only `comment_id`, `text`, an empty `label` (dropdown of the 7 groups) and `notes`. The two sheets hold the same comments in a different order. `--synthetic` or `--real` is required, and the sheet says so.
+- `labelmerge.py merge`: read both finished sheets, keep the comments **both** people labelled, check them, write `data/labelling/merged_draft.csv` and `data/labelling/disagreements.xlsx` (the comments they labelled differently, with an empty `label` for them to agree on), and print agreement and kappa.
+- `labelmerge.py finish`: write `data/labels.csv` (`comment_id, label_a, label_b, label, notes`) once every disagreement has an agreed label from the 7 groups, and make it read-only.
+
+**Never**
+- Put a model answer, the synthetic generator's intended group, the spam flag or any other hint in a sheet. A sheet that has an intended-group column is refused.
+- Label anything itself, or read `data/results.csv`, `data/synth/intended.csv` or any model output.
+- Overwrite a sheet, the draft, the disagreements sheet or `data/labels.csv` that already exists. They may hold the team's decisions or frozen labels. To start again, move or delete the file by hand.
+- Write a labels file with a blank, misspelt or unresolved label. It stops and lists the comment ids.
+- Print comment text. Messages name comment ids only.
+- Put `data/labelling/` in git. Only the finished `data/labels.csv` is committed.
+
+**Tests:** fake sheets with hand-worked agreement and kappa; both-labelled-only rule; misspelt, duplicate, missing-id and changed-text rows stop the merge by id; nothing is overwritten; `finish` refuses an open disagreement; `score.py` accepts the finished file.
 
 ---
 

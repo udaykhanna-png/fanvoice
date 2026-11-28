@@ -23,8 +23,10 @@ CHART_SHA256 = "3f288f4f26882c26b58931fb586a9b4f30370b5de38d69dc005b0bd05b08e113
 
 SECTIONS = ["hero", "groups", "complaints", "trends", "report", "scores", "coverage"]
 CONTROLS = ["model-select", "period-select", "topn-select", "sorter-select", "amount-select", "sort-button",
-            "refresh-button", "report-button", "backend-status", "model-status", "model-note", "synthetic-banner"]
-ROUTES = {"/sort", "/sort/status", "/results", "/report", "/score", "/status"}
+            "refresh-button", "report-button", "backend-status", "model-status", "model-note", "synthetic-banner",
+            "set-select", "set-delete", "set-state", "add-panel", "drop-zone", "file-input", "paste-box", "add-button",
+            "add-state", "download-button", "topics-note"]
+ROUTES = {"/sort", "/sort/status", "/results", "/report", "/score", "/status", "/datasets", "/datasets/", "/upload", "/paste"}
 
 
 class Page(HTMLParser):
@@ -148,7 +150,7 @@ def test_the_script_talks_only_to_the_local_backend() -> None:
     assert '":8000"' in JS
 
 
-def test_only_the_six_backend_routes_are_called() -> None:
+def test_only_the_known_backend_routes_are_called() -> None:
     called = set(re.findall(r'api\(\s*"(/[a-z/]+)', JS))
     assert called == ROUTES
 
@@ -220,3 +222,44 @@ def test_the_numbers_refresh_while_sorting_without_replacing_them_with_errors() 
 
 def test_the_page_says_when_the_ai_model_is_not_ready() -> None:
     assert "AI model not ready" in JS and "Showing saved results still works." in JS
+
+
+# --- Adding your own comments, switching sets, downloading the brief --------------------------------------------
+
+
+def test_real_or_made_up_must_be_chosen_before_anything_can_be_added() -> None:
+    assert HTML.count('name="realness"') == 2 and "checked" not in re.search(r"<fieldset.*?</fieldset>", HTML, re.S).group(0)
+    assert re.search(r'<button id="add-button"[^>]*disabled', HTML)
+    assert "!chosen" in JS and "synthetic" in JS
+
+
+def test_the_file_is_sent_as_it_is_and_the_page_never_reads_comment_text_itself() -> None:
+    assert "body: pickedFile" in JS and "application/octet-stream" in JS
+    for banned in ("FileReader", ".text()", ".arrayBuffer()", "Papa", "XLSX", "split(\",\")"):
+        assert banned not in JS, banned
+
+
+def test_deleting_a_set_asks_first_and_says_it_cannot_be_undone() -> None:
+    assert "window.confirm(" in JS and "This cannot be undone." in JS
+    assert re.search(r'id="set-delete"[^>]*hidden', HTML), "the demo cannot be deleted, so the button starts hidden"
+
+
+def test_the_help_box_says_there_is_no_official_export_button_and_warns_about_names() -> None:
+    assert "How do I get my comments into a file?" in HTML
+    assert "no official button" in HTML and "cannot catch a name typed inside a comment" in HTML
+    assert "stay on this computer" in HTML
+
+
+def test_the_brief_is_downloaded_with_its_synthetic_banner_and_check_note() -> None:
+    assert "fanvoice-brief.md" in JS and "lastReport.banner" in JS and "lastReport.check_note" in JS
+    assert 'id="download-button"' in HTML and re.search(r'id="download-button"[^>]*hidden', HTML)
+    assert "revokeObjectURL" in JS
+
+
+def test_the_page_shows_where_the_topics_came_from() -> None:
+    assert "topics_note" in JS and 'id="topics-note"' in HTML
+
+
+def test_a_chart_is_stopped_before_it_is_destroyed_and_not_animated_again() -> None:
+    body = JS[JS.index("function drawChart"):JS.index("const centerText")]
+    assert body.index(".stop()") < body.index(".destroy()") and "animation: false" in body

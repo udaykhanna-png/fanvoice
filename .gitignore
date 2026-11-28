@@ -9,3 +9,9 @@ __pycache__/
 .claude/settings.local.json
 data/oof_predictions.csv
 data/oof_predictions.json
+
+# Blank and half-finished label sheets for the two labellers (the merged data/labels.csv is what gets committed)
+data/labelling/
+
+# Comment sets added through the page (cleaned real comments and their results): never committed
+data/uploads/
