@@ -204,10 +204,11 @@ def test_results_shape_and_hand_counts(client, sorted_data):
     assert response.status_code == 200
     body = response.json()
     assert set(body) == {
-        "synthetic", "banner", "model", "period", "top_n", "sort_state", "group_counts",
+        "synthetic", "banner", "model", "period", "top_n", "scope", "sort_state", "group_counts",
         "top_requests", "complaints_per_video", "most_complained", "trend", "topic_trend", "coverage",
         "topics_note",
     }
+    assert body["scope"] == "all"
     assert body["topics_note"] is None, "synthetic comments use the plan's keywords, not discovery"
     assert (body["model"], body["period"], body["top_n"], body["sort_state"]) == (E4B, "W", 5, "idle")
 
@@ -532,9 +533,10 @@ def test_report_shape_and_synthetic_label(client, sorted_data, report_model):
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body) == {
-        "synthetic", "banner", "text", "model", "writer_model", "sort_state", "sources",
+        "synthetic", "banner", "text", "model", "scope", "writer_model", "sort_state", "sources",
         "example_ids", "cached", "check_note",
     }
+    assert body["scope"] == "all"
     assert body["text"].startswith(SYNTHETIC_BANNER)
     assert body["synthetic"] is True and body["banner"] == SYNTHETIC_BANNER
     assert (body["model"], body["writer_model"], body["cached"]) == (E4B, E4B, False)
@@ -1658,3 +1660,105 @@ def test_deleting_a_set_removes_its_labels_too(data_dir):
     path.chmod(0o444)                                             # frozen labels are read-only
     client.delete(f"/datasets/{set_id}")
     assert not set_dir(data_dir, set_id).exists()
+
+
+
+# --- GET /results?scope=: the same comments the sorter picks -----------------------------------------------------
+
+BIG = 400   # more than 300, so a sample of 300 really is smaller than the whole set
+
+
+def big_client(data_dir: Path, sorted_count: int = BIG, labels: dict[str, str] | None = None) -> TestClient:
+    """A comments file of BIG rows; the first `sorted_count` of them sorted by gemma4:e4b."""
+    rows = [(f"b{i}", "v1", "Video", "2026-06-01", f"comment {i}", i % 5, "user")
+            for i in range(BIG)]
+    pd.DataFrame(rows, columns=["comment_id", "video_id", "video_title", "published_at", "text",
+                                "like_count", "username"]).to_csv(data_dir / "comments.csv", index=False)
+    write_results(data_dir, [(f"b{i}", "praise" if i % 2 else "question", E4B) for i in range(sorted_count)])
+    if labels is not None:
+        write_labels_file(data_dir, labels=labels)
+    settings = main.Settings(data_dir=data_dir, comments_file="comments.csv",
+                             labels_file=LABELS_NAME if labels is not None else None)
+    return TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+
+
+def counted(body: dict) -> int:
+    return next(row["count"] for row in body["coverage"] if row["item"] == "counted")
+
+
+def test_results_cover_every_comment_unless_a_scope_is_asked_for(data_dir):
+    client = big_client(data_dir)
+    body = client.get("/results").json()
+    assert body["scope"] == "all" and counted(body) == BIG
+    assert client.get("/results", params={"scope": "all"}).json()["group_counts"] == body["group_counts"]
+
+
+def test_a_scope_of_300_counts_only_those_300_comments(data_dir):
+    body = big_client(data_dir).get("/results", params={"scope": "random-300"}).json()
+    assert body["scope"] == "random-300"
+    assert counted(body) == 300
+    assert sum(row["count"] for row in body["group_counts"]) == 300
+    coverage = {row["item"]: row["count"] for row in body["coverage"]}
+    assert coverage["comments_in_table"] == 300 and coverage["not_sorted"] == 0
+    assert coverage["results_not_in_comments"] == 0, "the results of the other comments are cut away too"
+
+
+def test_a_scope_larger_than_the_set_is_just_the_whole_set(data_dir):
+    body = big_client(data_dir).get("/results", params={"scope": "random-1000"}).json()
+    assert counted(body) == BIG
+
+
+def test_the_scope_is_the_same_sample_the_sorter_picks_and_does_not_change_between_calls(data_dir):
+    big_client(data_dir)
+    settings = main.Settings(data_dir=data_dir, comments_file="comments.csv")
+    comments = main._load_comments(settings)
+    picked = main._pick_comments(settings, comments, main.SortRequest(pick="random", limit=300))
+    viewed = main._scope_comments(settings, comments, "random-300")
+    again = main._scope_comments(settings, comments, "random-300")
+    assert list(picked["comment_id"]) == list(viewed["comment_id"]) == list(again["comment_id"])
+    assert len(viewed) == 300 and list(viewed.index) == sorted(viewed.index)
+
+
+def test_the_part_of_a_scope_the_model_has_not_sorted_is_reported_as_not_sorted(data_dir):
+    body = big_client(data_dir, sorted_count=50).get("/results", params={"scope": "random-300"}).json()
+    coverage = {row["item"]: row["count"] for row in body["coverage"]}
+    assert coverage["comments_in_table"] == 300
+    assert coverage["counted"] + coverage["not_sorted"] == 300 and coverage["not_sorted"] > 0
+
+
+def test_the_labelled_scope_counts_only_the_hand_labelled_comments(data_dir):
+    labels = {"b1": "praise", "b2": "question", "b3": "praise", "zz": "spam"}
+    body = big_client(data_dir, labels=labels).get("/results", params={"scope": "labelled"}).json()
+    assert counted(body) == 3 and body["scope"] == "labelled"
+
+
+def test_the_labelled_scope_says_why_when_there_are_no_labels(data_dir):
+    error = assert_error(big_client(data_dir).get("/results", params={"scope": "labelled"}), 422, "no_labels")
+    assert "labels" in error["message"]
+
+
+def test_an_unknown_scope_is_refused(data_dir):
+    response = big_client(data_dir).get("/results", params={"scope": "everything"})
+    assert response.status_code == 422
+
+
+def test_a_scope_for_a_model_with_no_results_is_still_no_results(data_dir):
+    client = big_client(data_dir)
+    assert_error(client.get("/results", params={"scope": "random-300", "model": "gemma4:e2b"}), 404, "no_results")
+
+
+def test_the_scope_never_changes_the_saved_results(data_dir):
+    client = big_client(data_dir)
+    before = (data_dir / "results.csv").read_bytes()
+    client.get("/results", params={"scope": "random-300"})
+    assert (data_dir / "results.csv").read_bytes() == before
+
+
+def test_the_brief_is_kept_separately_for_each_scope(client, sorted_data, report_model):
+    first = client.get("/report", params={"scope": "all"}).json()
+    other = client.get("/report", params={"scope": "random-300"}).json()   # the same ten comments here, but a different scope
+    assert (first["scope"], first["cached"]) == ("all", False)
+    assert (other["scope"], other["cached"]) == ("random-300", False)
+    assert len(report_model.calls) == 2, "a brief written for one scope is never served for another"
+    again = client.get("/report", params={"scope": "random-300"}).json()
+    assert again["cached"] is True and len(report_model.calls) == 2

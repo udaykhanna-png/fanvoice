@@ -135,6 +135,8 @@ _PLAIN_NUMBER = re.compile(r"^\d[\d.,]*\s?(%|percent)?$", re.IGNORECASE)
 
 SortState = Literal["idle", "running", "done", "failed"]
 SortPick = Literal["first", "random", "labelled"]
+# Which comments a results view covers. The two samples are the same fixed samples the sorter picks.
+ResultScope = Literal["all", "random-300", "random-1000", "labelled"]
 
 
 # --- Settings ------------------------------------------------------------------------------------
@@ -277,6 +279,10 @@ class ResultsQuery(BaseModel):
     model: str | None = Field(default=None, description="Whose groups to count. Default: the FANVOICE_MODEL setting.")
     period: Literal["W", "M"] = "W"
     top_n: int = Field(default=counts.DEFAULT_TOP_N, ge=1, le=MAX_TOP_N)
+    scope: ResultScope = Field(
+        default="all",
+        description="Which comments to count: all of them (default), the fixed sample of 300 or 1,000 that "
+                    "POST /sort picks, or only the hand-labelled ones.")
 
     @field_validator("model")
     @classmethod
@@ -342,6 +348,7 @@ class ResultsResponse(DataLabel):
     model: str
     period: Literal["W", "M"]
     top_n: int
+    scope: ResultScope = "all"
     sort_state: SortState
     group_counts: list[GroupCountRow]
     top_requests: list[TopRequestRow]
@@ -373,6 +380,7 @@ class SourceRow(BaseModel):
 class ReportResponse(DataLabel):
     text: str
     model: str
+    scope: ResultScope = "all"
     writer_model: str
     sort_state: SortState
     sources: list[SourceRow]
@@ -676,9 +684,13 @@ def _topics(settings: Settings) -> dict[str, list[str]]:
     return keywords if keywords and keywords != SYNTH_TOPIC_KEYWORDS else {}
 
 
-def _build_tables(settings: Settings, model: str, period: str,
-                  top_n: int) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object], str | None]:
-    """The comments, the results, the counted tables, and a note about where the topics came from."""
+def _build_tables(settings: Settings, model: str, period: str, top_n: int,
+                  scope: str = "all") -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object], str | None]:
+    """The comments, the results, the counted tables, and a note about where the topics came from.
+
+    With a scope other than "all", both the comments and the results are cut down to that part first, so every
+    count, the coverage table and the report describe the same comments. The counting itself does not change.
+    """
     comments = _load_comments(settings)
     results = _load_results(settings)
     present = {str(m).strip() for m in results["model"].dropna()}
@@ -687,6 +699,9 @@ def _build_tables(settings: Settings, model: str, period: str,
         found = ", ".join(sorted(present)) or "none"
         raise ApiError(404, "no_results",
                        f"No results for model {model!r} yet. Models in the results: {found}.{hint}")
+    if scope != "all":
+        comments = _scope_comments(settings, comments, scope)
+        results = results[results["comment_id"].astype(str).isin(set(comments["comment_id"].astype(str)))]
     topics = _topics(settings)
     note: str | None = None
     try:
@@ -763,26 +778,45 @@ def _dataset_error(err: datasets.DatasetError, data_dir: Path) -> ApiError:
     return ApiError(_DATASET_STATUS.get(err.code, 422), err.code, _safe(err, data_dir))
 
 
+def _random_sample(comments: pd.DataFrame, size: int) -> pd.DataFrame:
+    """The fixed random sample. The same comments every time, for sorting and for the results view."""
+    return comments.sample(n=min(size, len(comments)), random_state=SAMPLE_SEED).sort_index()
+
+
+def _labelled_comments(settings: Settings, comments: pd.DataFrame) -> pd.DataFrame:
+    """Only the hand-labelled comments. Raises ApiError with a plain reason when it cannot."""
+    labels_path = settings.labels_path
+    if labels_path is None or not labels_path.is_file():
+        raise ApiError(422, "no_labels",
+                       "There is no hand labels file to pick from. Put the finished hand labels in data/ "
+                       "and set FANVOICE_LABELS_FILE to its name.")
+    try:
+        wanted = set(score.labelled_ids(labels_path, settings.data_dir))
+    except score.ScoreError as err:
+        raise ApiError(422, "score_failed", _safe(err, settings.data_dir)) from None
+    picked = comments[comments["comment_id"].astype(str).isin(wanted)]
+    if picked.empty:
+        raise ApiError(422, "no_comments", "None of the hand-labelled comments are in the comments file.")
+    return picked
+
+
+def _scope_comments(settings: Settings, comments: pd.DataFrame, scope: str) -> pd.DataFrame:
+    """The comments a results view covers. "all" is every comment, as before."""
+    if scope == "all":
+        return comments
+    if scope == "labelled":
+        return _labelled_comments(settings, comments)
+    return _random_sample(comments, int(scope.split("-", 1)[1]))
+
+
 def _pick_comments(settings: Settings, comments: pd.DataFrame, body: SortRequest) -> pd.DataFrame:
     """The comments this sort should cover. Raises ApiError with a plain reason when it cannot."""
     if body.pick == "random":
         if body.limit is None:
             raise ApiError(422, "limit_needed", "A random sample needs a limit: say how many comments to sort.")
-        picked = comments.sample(n=min(body.limit, len(comments)), random_state=SAMPLE_SEED)
-        return picked.sort_index()
+        return _random_sample(comments, body.limit)
     if body.pick == "labelled":
-        labels_path = settings.labels_path
-        if labels_path is None or not labels_path.is_file():
-            raise ApiError(422, "no_labels",
-                           "There is no hand labels file to pick from. Put the finished hand labels in data/ "
-                           "and set FANVOICE_LABELS_FILE to its name.")
-        try:
-            wanted = set(score.labelled_ids(labels_path, settings.data_dir))
-        except score.ScoreError as err:
-            raise ApiError(422, "score_failed", _safe(err, settings.data_dir)) from None
-        comments = comments[comments["comment_id"].astype(str).isin(wanted)]
-        if comments.empty:
-            raise ApiError(422, "no_comments", "None of the hand-labelled comments are in the comments file.")
+        comments = _labelled_comments(settings, comments)
     if body.limit is not None:
         return comments.head(body.limit)
     if len(comments) > MAX_COMMENTS_PER_SORT:
@@ -933,9 +967,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         hub = _hub(request)
         cfg = _active(hub)
         model = query.model or _default_model()
-        _, _, tables, topics_note = _build_tables(cfg, model, query.period, query.top_n)
+        _, _, tables, topics_note = _build_tables(cfg, model, query.period, query.top_n, query.scope)
         return ResultsResponse(
-            model=model, period=query.period, top_n=query.top_n, sort_state=_sort_state(hub),
+            model=model, period=query.period, top_n=query.top_n, scope=query.scope, sort_state=_sort_state(hub),
             group_counts=_rows(tables["group_counts"]),
             top_requests=_rows(tables["top_requests"]),
             complaints_per_video=_rows(tables["complaints_per_video"]),
@@ -954,7 +988,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cfg = _active(hub)
         model = query.model or _default_model()
         writer = query.writer_model or _default_model()
-        key = (hub.active_id, model, writer, query.period, query.top_n,
+        key = (hub.active_id, model, writer, query.period, query.top_n, query.scope,
                _stamp(cfg.results_path), _stamp(cfg.comments_path))
         cached = hub.report_cache.get(key)
         if cached is not None:
@@ -963,7 +997,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not hub.report_lock.acquire(blocking=False):
             raise ApiError(409, "report_running", "A report is already being written. Try again shortly.")
         try:
-            comments, results, tables, _ = _build_tables(cfg, model, query.period, query.top_n)
+            comments, results, tables, _ = _build_tables(cfg, model, query.period, query.top_n, query.scope)
             if int(tables["group_counts"]["count"].sum()) == 0:
                 raise ApiError(404, "no_results",
                                "None of the saved results match the comments file, so there is nothing to report on.")
@@ -984,7 +1018,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise ApiError(503, "model_unavailable", _safe(err, cfg.data_dir)) from None
 
             response = ReportResponse(
-                text=written.text, model=model, writer_model=written.writer_model,
+                text=written.text, model=model, writer_model=written.writer_model, scope=query.scope,
                 sort_state=_sort_state(hub),
                 sources=[{"number": s.number, "table": s.table, "where": s.where} for s in written.sources],
                 example_ids=list(written.example_ids),

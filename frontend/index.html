@@ -32,18 +32,12 @@
   </ol>
 
   <main class="layout">
-    <section id="hero" class="block" aria-labelledby="hero-title">
-      <h2 id="hero-title">Make this next</h2>
-      <p id="topics-note" class="note" hidden></p>
-      <div class="state" data-state></div>
-      <div class="hero-grid" data-body></div>
-    </section>
-
     <aside class="side" aria-label="Your comments and sorting">
       <section id="start" class="panel" aria-labelledby="start-title">
-        <h2 id="start-title">Your comments</h2>
+        <details id="comments-panel" class="fold" open>
+        <summary><h2 id="start-title">Comments to analyse</h2><span id="start-brief" class="note"></span></summary>
         <div class="set-row">
-          <label>Working on
+          <label>Active comment set
             <select id="set-select"></select>
           </label>
           <button id="set-delete" type="button" class="ghost danger" hidden>Delete this set</button>
@@ -83,15 +77,16 @@
             <p>Your comments stay on this computer. FanVoice removes name columns and @mentions, but it cannot catch a name typed inside a comment, so look over pasted text before you add it.</p>
           </details>
         </details>
+        </details>
       </section>
       <section class="controls" aria-label="Controls">
         <div class="sorter">
-          <label>How many
+          <label>Sort how many?
             <select id="amount-select"></select>
           </label>
           <button id="sort-button" type="button" class="primary">Sort my comments</button>
         </div>
-        <p class="note">A few minutes for 300 comments. The smaller, faster AI model is under Advanced.</p>
+        <p class="note">This sets how many comments the next sort does, and the results then show that sample. Change what is shown with “Show results for”. The smaller, faster AI model is under Advanced.</p>
         <div id="sort-progress" class="progress" hidden>
           <div class="bar"><span id="sort-progress-fill"></span></div>
           <p id="sort-progress-text" aria-live="polite"></p>
@@ -99,19 +94,19 @@
         <details id="advanced" class="more adv">
           <summary>Advanced</summary>
           <div class="adv-grid">
-            <label>Sort with
+            <label>Sorting model
               <select id="sorter-select"></select>
             </label>
-            <label>Show results from
+            <label>Results from model
               <select id="model-select"></select>
             </label>
-            <label>Period
+            <label>Group trends by
               <select id="period-select">
                 <option value="W">Weekly</option>
                 <option value="M">Monthly</option>
               </select>
             </label>
-            <label>Top requests
+            <label>Topics to show
               <select id="topn-select">
                 <option value="3">3</option>
                 <option value="5" selected>5</option>
@@ -124,62 +119,107 @@
       </section>
     </aside>
 
-    <div class="rest">
-      <section id="groups" class="block" aria-labelledby="groups-title">
-        <h2 id="groups-title">What your audience says</h2>
-        <p class="note">Mixed-language comments (Hinglish and others) are shown as the paler part of each bar and as their own column, not hidden.</p>
-        <div class="state" data-state></div>
-        <div class="two" data-body>
-          <figure class="chart-card"><figcaption id="groups-caption"></figcaption><div class="chart-wrap tall"><canvas id="groups-chart" role="img" aria-label="Comments per group; the paler part of each bar is the mixed-language comments"></canvas></div></figure>
-          <div class="table-wrap"><table id="groups-table"></table></div>
-        </div>
-      </section>
-
-      <section id="complaints" class="block" aria-labelledby="complaints-title">
-        <h2 id="complaints-title">Complaint radar</h2>
-        <div class="state" data-state></div>
-        <div class="two" data-body>
-          <figure class="chart-card"><div class="chart-wrap tall"><canvas id="complaints-chart" role="img" aria-label="Share of each video's comments that are complaints"></canvas></div></figure>
-          <div class="table-wrap"><table id="complaints-table"></table></div>
-        </div>
-      </section>
-
-      <section id="trends" class="block" aria-labelledby="trends-title">
-        <h2 id="trends-title">Over time</h2>
-        <div class="state" data-state></div>
-        <div class="two" data-body>
-          <figure class="chart-card"><figcaption>Comments per group</figcaption><div class="chart-wrap"><canvas id="trend-chart" role="img" aria-label="Comments per group over time"></canvas></div></figure>
-          <figure class="chart-card"><figcaption>Content requests per topic</figcaption><div class="chart-wrap"><canvas id="topic-chart" role="img" aria-label="Content requests per topic over time"></canvas></div></figure>
-        </div>
-        <details class="more"><summary>Show the tables</summary>
-          <div class="table-wrap"><table id="trend-table"></table></div>
-          <div class="table-wrap"><table id="topic-table"></table></div>
-        </details>
-      </section>
-
-      <section id="report" class="block" aria-labelledby="report-title">
-        <h2 id="report-title">Creator brief</h2>
-        <p class="note">Written by the local AI from the counted numbers only. Every number is checked against the tables, but a person should still read it.</p>
-        <div class="actions">
-          <button id="report-button" type="button" class="primary">Write the brief</button>
-          <button id="download-button" type="button" class="ghost" hidden>Download the brief</button>
-        </div>
-        <div class="state" data-state></div>
-        <article class="brief" data-body></article>
-      </section>
-
-      <section id="scores" class="block" aria-labelledby="scores-title">
-        <h2 id="scores-title">How good is the sorting?</h2>
-        <div class="state" data-state></div>
-        <div data-body></div>
-      </section>
-
-      <section id="coverage" class="block" aria-labelledby="coverage-title">
-        <h2 id="coverage-title">What was counted</h2>
-        <div class="state" data-state></div>
-        <div class="table-wrap" data-body><table id="coverage-table"></table></div>
-      </section>
+  <div class="content">
+    <div id="tabs" class="tabs" role="tablist" aria-label="Results" hidden>
+      <button type="button" class="tab" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Make this next</button>
+      <button type="button" class="tab" role="tab" id="tab-groups" aria-controls="panel-groups" aria-selected="false" tabindex="-1">What fans write</button>
+      <button type="button" class="tab" role="tab" id="tab-trends" aria-controls="panel-trends" aria-selected="false" tabindex="-1">Trends</button>
+      <button type="button" class="tab" role="tab" id="tab-brief" aria-controls="panel-brief" aria-selected="false" tabindex="-1">Brief</button>
+      <button type="button" class="tab" role="tab" id="tab-evaluation" aria-controls="panel-evaluation" aria-selected="false" tabindex="-1">Evaluation</button>
     </div>
+    <div id="panel-overview" class="tabpanel" role="tabpanel" aria-labelledby="tab-overview">
+      <section id="hero" class="block" aria-labelledby="hero-title">
+        <h2 id="hero-title">Make this next</h2>
+        <div class="scope-row">
+          <label>Show results for
+            <select id="scope-select"></select>
+          </label>
+          <p id="results-scope" class="scope" role="status"></p>
+        </div>
+        <details class="how-ranked">
+          <summary>How is this ranked?</summary>
+          <p id="ranking-note" class="note">Requests are ranked by how many fans asked for the topic. The likes on those comments are shown next to each topic and only break a tie between topics with the same number of requests.</p>
+        </details>
+        <p id="topics-note" class="note" hidden></p>
+        <div class="state" data-state></div>
+        <div class="hero-grid" data-body></div>
+      </section>
+        <section id="summary" class="block" aria-labelledby="summary-title">
+          <h2 id="summary-title">Key numbers</h2>
+          <div class="state" data-state></div>
+          <div class="tiles" data-body></div>
+        </section>
+    </div>
+    <div id="panel-groups" class="tabpanel" role="tabpanel" aria-labelledby="tab-groups" hidden>
+        <section id="groups" class="block" aria-labelledby="groups-title">
+          <h2 id="groups-title">What fans are writing</h2>
+          <p class="note">Mixed-language comments (Hinglish and others) are shown as the paler part of each bar and as their own column, not hidden.</p>
+          <div class="state" data-state></div>
+          <div class="two" data-body>
+            <figure class="chart-card"><figcaption id="groups-caption"></figcaption><div class="chart-wrap tall"><canvas id="groups-chart" role="img" aria-label="Comments per group; the paler part of each bar is the mixed-language comments"></canvas></div>
+              <p class="key"><span class="sw solid" aria-hidden="true"></span> Comments not flagged as mixed-language <span class="sw pale" aria-hidden="true"></span> Mixed-language comments (Hinglish and others), the paler part of each bar</p></figure>
+            <div class="table-wrap"><table id="groups-table"></table></div>
+          </div>
+        </section>
+        <section id="complaints" class="block" aria-labelledby="complaints-title">
+          <h2 id="complaints-title">Where fans complain</h2>
+          <div class="state" data-state></div>
+          <div class="two" data-body>
+            <figure class="chart-card"><div class="chart-wrap tall"><canvas id="complaints-chart" role="img" aria-label="Share of each video's comments that are complaints"></canvas></div></figure>
+            <div class="table-wrap"><table id="complaints-table"></table></div>
+          </div>
+        </section>
+        <section id="coverage" class="block" aria-labelledby="coverage-title">
+          <h2 id="coverage-title">What the counts cover</h2>
+          <div class="state" data-state></div>
+          <div class="table-wrap" data-body><table id="coverage-table"></table></div>
+        </section>
+    </div>
+    <div id="panel-trends" class="tabpanel" role="tabpanel" aria-labelledby="tab-trends" hidden>
+        <section id="trends" class="block" aria-labelledby="trends-title">
+          <h2 id="trends-title">How it shifts over time</h2>
+          <div class="state" data-state></div>
+          <div class="two" data-body>
+            <figure class="chart-card"><figcaption>Comments per group</figcaption><div class="chart-wrap"><canvas id="trend-chart" role="img" aria-label="Comments per group over time"></canvas></div></figure>
+            <figure class="chart-card"><figcaption>Content requests per topic</figcaption><div class="chart-wrap"><canvas id="topic-chart" role="img" aria-label="Content requests per topic over time"></canvas></div></figure>
+          </div>
+          <details class="more"><summary>Show the tables</summary>
+            <div class="table-wrap"><table id="trend-table"></table></div>
+            <div class="table-wrap"><table id="topic-table"></table></div>
+          </details>
+        </section>
+    </div>
+    <div id="panel-brief" class="tabpanel" role="tabpanel" aria-labelledby="tab-brief" hidden>
+        <section id="report" class="block" aria-labelledby="report-title">
+          <h2 id="report-title">Creator brief</h2>
+          <p class="note">Written by the local AI from the counted numbers only. Every number is checked against the tables, but a person should still read it.</p>
+          <div class="actions">
+            <button id="report-button" type="button" class="primary">Write the brief</button>
+            <button id="download-button" type="button" class="ghost" hidden>Download the brief</button>
+          </div>
+          <div class="state" data-state></div>
+          <article class="brief" data-body></article>
+        </section>
+    </div>
+    <div id="panel-evaluation" class="tabpanel" role="tabpanel" aria-labelledby="tab-evaluation" hidden>
+        <section id="scores" class="block" aria-labelledby="scores-title">
+          <h2 id="scores-title">How the sorting was evaluated</h2>
+          <p id="scores-reminder" class="warns" role="note" hidden>Reminder: these scores were measured on made-up comments, so they are not real-world accuracy.</p>
+          <details class="glossary">
+            <summary>What do these terms mean?</summary>
+            <dl>
+              <dt>Accuracy</dt><dd>The share of the hand-labelled comments that the model put in the same group as the people did.</dd>
+              <dt>Macro-F1</dt><dd>A score from 0 to 1 that judges each group separately and then averages them, so small groups count as much as big ones. It is fairer than accuracy when most comments are praise.</dd>
+              <dt>Cohen’s kappa</dt><dd>How well two sets of labels agree after taking away the agreement you would get by chance. 0 means no better than chance and 1 means perfect agreement. It is shown for the two human labellers and for each model.</dd>
+              <dt>Out-of-fold predictions</dt><dd>For the two classical models (logistic regression and XGBoost): the labelled comments are split into parts, and each comment is predicted by a model that was trained on the other parts and never saw it. This stops the scores from looking better than they are.</dd>
+              <dt>Baseline</dt><dd>The score you would get by always guessing the most common group. A model has to beat it to be worth anything.</dd>
+            </dl>
+          </details>
+          <div class="state" data-state></div>
+          <div data-body></div>
+        </section>
+    </div>
+  </div>
   </main>
 
   <footer class="foot">

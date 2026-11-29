@@ -24,6 +24,15 @@
     { value: "all", label: "All comments", body: {} },
   ];
   const LABELLED_AMOUNT = { value: "labelled", label: "Only the hand-labelled comments", body: { pick: "labelled" } };
+  // Which comments the results cover. The values are the ones the backend takes (GET /results?scope=), and they match
+  // the "Sort how many?" values, so sorting a sample can show that same sample.
+  const SCOPES = [
+    { value: "all", label: "All sorted comments" },
+    { value: "random-300", label: "The 300-comment sample" },
+    { value: "random-1000", label: "The 1,000-comment sample" },
+  ];
+  const LABELLED_SCOPE = { value: "labelled", label: "The hand-labelled comments" };
+  const SCOPE_NAMES = { "random-300": "the 300-comment sample", "random-1000": "the 1,000-comment sample", labelled: "the hand-labelled comments" };
   const LIVE_REFRESH_EVERY = 8; // polls (about 1 second each) between refreshes of the numbers while sorting
 
   const MODEL_KIND = { gemma: "Gemma, local model", ml: "Classical ML, out-of-fold", baseline: "Baseline, not a model" };
@@ -159,7 +168,12 @@
     clear(table);
     if (caption) table.append(el("caption", { text: caption }));
     const head = el("tr");
-    for (const column of columns) head.append(el("th", { scope: "col", text: column.label }));
+    for (const column of columns) {
+      const th = el("th", { scope: "col" });
+      if (column.dot) th.append(dot(column.dot));
+      th.append(document.createTextNode(column.label));
+      head.append(th);
+    }
     table.append(el("thead", {}, head));
     const body = el("tbody");
     for (const row of rows) {
@@ -247,16 +261,52 @@
     }
   }
 
+  // ---------- tabs: the results are split into five panels ----------
+
+  const TAB_NAMES = ["overview", "groups", "trends", "brief", "evaluation"];
+
+  function selectTab(name, focus) {
+    if (TAB_NAMES.indexOf(name) < 0) return;
+    for (const tab of TAB_NAMES) {
+      const button = document.getElementById("tab-" + tab);
+      const on = tab === name;
+      button.setAttribute("aria-selected", String(on));
+      button.tabIndex = on ? 0 : -1;
+      document.getElementById("panel-" + tab).hidden = !on;
+      if (on && focus) button.focus();
+    }
+    // A chart drawn while its panel was hidden has no size yet; ask each one to measure itself again.
+    for (const id of Object.keys(charts)) charts[id].resize();
+  }
+
+  function wireTabs() {
+    const bar = document.getElementById("tabs");
+    bar.addEventListener("click", (event) => {
+      const button = event.target.closest("button.tab");
+      if (button) selectTab(button.id.replace("tab-", ""));
+    });
+    bar.addEventListener("keydown", (event) => {
+      const here = TAB_NAMES.indexOf(document.activeElement.id.replace("tab-", ""));
+      if (here < 0) return;
+      const moves = { ArrowRight: here + 1, ArrowLeft: here - 1, Home: 0, End: TAB_NAMES.length - 1 };
+      if (!(event.key in moves)) return;
+      event.preventDefault();
+      selectTab(TAB_NAMES[(moves[event.key] + TAB_NAMES.length) % TAB_NAMES.length], true);
+    });
+  }
+
   const RESULT_SECTIONS = ["hero", "groups", "complaints", "trends", "coverage"];
-  const DETAIL_SECTIONS = ["groups", "complaints", "trends", "report", "scores", "coverage"];
+  const DETAIL_SECTIONS = ["summary", "groups", "complaints", "trends", "report", "scores", "coverage"];
 
   // The steps guide shows until something has been sorted. Until then only the "Make this next" box is shown,
   // with one message, instead of more empty sections.
   function showSteps(sorted, problemCode) {
     const list = document.getElementById("steps");
     list.hidden = sorted;
+    document.getElementById("tabs").hidden = !sorted;
     for (const id of DETAIL_SECTIONS) document.getElementById(id).hidden = !sorted;
     if (sorted) return;
+    selectTab("overview"); // nothing is sorted yet, so only the first panel shows, with its one message
     const current = problemCode === "no_data_file" ? 1 : 2;
     for (const item of list.children) {
       const number = Number(item.dataset.step);
@@ -276,8 +326,10 @@
     if (body && body.synthetic) {
       banner.textContent = body.banner || "Synthetic data: not real-world results.";
       banner.hidden = false;
+      document.getElementById("scores-reminder").hidden = false;
     } else if (body && body.synthetic === false) {
       banner.hidden = true;
+      document.getElementById("scores-reminder").hidden = true;
     }
   }
 
@@ -338,10 +390,10 @@
     const first = rows[0];
     const figures = el("div", { class: "figures" });
     const numbers = [
-      [first.comments, "fans asked for it"],
-      [first.likes, "likes on those requests"],
+      [first.comments, "content-request comments about this topic"],
+      [first.likes, "likes on those comments"],
     ];
-    if (first.mixed) numbers.push([first.mixed, "in mixed language"]);
+    if (first.mixed) numbers.push([first.mixed, "of those comments are mixed-language"]);
     for (const [value, label] of numbers) {
       const big = el("b", { text: "0" });
       figures.append(el("div", { class: "figure" }, big, el("span", { text: label })));
@@ -360,10 +412,48 @@
           el("span", { class: "badge", text: row.rank }),
           el("div", {},
             el("div", { class: "name" }, pretty(row.topic), row.mixed ? el("span", { class: "tag", text: row.mixed + " mixed" }) : null),
-            el("div", { class: "meta", text: fmtInt(row.comments) + " requests · " + fmtInt(row.likes) + " likes" }))),
+            el("div", { class: "meta", text: fmtInt(row.comments) + " comments · " + fmtInt(row.likes) + " likes" }))),
       );
     }
     parts.body.append(runners);
+  }
+
+  // Which comments the numbers are about: the backend's own coverage counts, not a guess from the selector.
+  function coverageCount(data, item) {
+    const row = (data.coverage || []).find((entry) => entry.item === item);
+    return row ? row.count : null;
+  }
+
+  function renderScope(data) {
+    const counted = coverageCount(data, "counted");
+    const total = coverageCount(data, "comments_in_table");
+    const notSorted = coverageCount(data, "not_sorted");
+    const node = document.getElementById("results-scope");
+    if (counted === null || total === null) {
+      node.textContent = "";
+      return;
+    }
+    node.textContent = "Showing " + data.model + "’s sorting of " + fmtInt(counted) + " of " + fmtInt(total) + " comments" +
+      (SCOPE_NAMES[data.scope] ? " in " + SCOPE_NAMES[data.scope] : "") +
+      (notSorted ? " (" + fmtInt(notSorted) + " not sorted by this model yet)" : "") + ".";
+  }
+
+  function tile(label, value, meta) {
+    return el("div", { class: "tile" }, el("div", { class: "tile-label", text: label }), el("div", { class: "tile-value", text: value }), el("div", { class: "tile-meta", text: meta }));
+  }
+
+  function renderSummary(data) {
+    const parts = showBody("summary");
+    clear(parts.body);
+    const counted = coverageCount(data, "counted");
+    const total = coverageCount(data, "comments_in_table");
+    const top = (data.top_requests || [])[0];
+    const worst = (data.most_complained || [])[0];
+    parts.body.append(
+      tile("Comments analysed", counted === null ? "–" : fmtInt(counted), total === null ? "" : "of " + fmtInt(total) + " comments, sorted by " + data.model),
+      tile("Top content request", top ? pretty(top.topic) : "None yet", top ? fmtInt(top.comments) + " comments · " + fmtInt(top.likes) + " likes" : "No fan has asked for a topic"),
+      tile("Most complained-about video", worst ? (worst.video_title || worst.video_id) : "None yet", worst ? fmtInt(worst.complaints) + " of " + fmtInt(worst.comments) + " comments (" + fmtPercent(worst.complaint_pct) + ")" : "No complaints found"),
+    );
   }
 
   function renderGroups(data) {
@@ -462,19 +552,35 @@
     }));
   }
 
+  // "2026-06-01" shows as "Jun 1" on the axis. The tooltip still shows the full date, and the tables keep it too.
+  function shortDate(label) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(label));
+    if (!match) return label;
+    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).toLocaleDateString("en", { month: "short", day: "numeric" });
+  }
+
   function lineOptions() {
     return {
       interaction: { mode: "index", intersect: false },
-      plugins: { legend: { position: "bottom", labels: { color: MUTED, boxWidth: 12, padding: 10 } } },
-      scales: { x: { ...axisStyle, grid: { display: false } }, y: { ...axisStyle, beginAtZero: true } },
+      plugins: { legend: { position: "bottom", labels: { color: MUTED, usePointStyle: true, boxWidth: 8, boxHeight: 8, padding: 14 } } },
+      scales: {
+        x: { ...axisStyle, grid: { display: false }, ticks: { color: MUTED, maxTicksLimit: 6, maxRotation: 0, autoSkip: true, callback(value) { return shortDate(this.getLabelForValue(value)); } } },
+        y: { ...axisStyle, beginAtZero: true },
+      },
     };
   }
 
-  function plainTable(id, rows) {
+  // colorFor(key, index) gives a series the same colour as in its chart (index counts the series, not the date column).
+  function plainTable(id, rows, colorFor) {
     const keys = Object.keys(rows[0] || {});
+    const series = keys.filter((key) => key !== "period_start");
     makeTable(
       document.getElementById(id),
-      keys.map((key) => ({ label: pretty(key), render: (row) => (typeof row[key] === "number" ? fmtInt(row[key]) : row[key]) })),
+      keys.map((key) => ({
+        label: pretty(key),
+        dot: colorFor && key !== "period_start" ? colorFor(key, series.indexOf(key)) : null,
+        render: (row) => (typeof row[key] === "number" ? fmtInt(row[key]) : row[key]),
+      })),
       rows,
     );
   }
@@ -493,7 +599,7 @@
         data: { labels: trend.map((row) => row.period_start), datasets: lineDatasets(trend, (key) => groupColor(key), ["total"]) },
         options: lineOptions(),
       });
-      plainTable("trend-table", trend);
+      plainTable("trend-table", trend, (key) => (key === "total" ? null : groupColor(key)));
     }
     if (topics.length) {
       drawChart("topic-chart", {
@@ -501,7 +607,7 @@
         data: { labels: topics.map((row) => row.period_start), datasets: lineDatasets(topics, (key, index) => TOPIC_COLORS[index % TOPIC_COLORS.length], []) },
         options: lineOptions(),
       });
-      plainTable("topic-table", topics);
+      plainTable("topic-table", topics, (key, index) => TOPIC_COLORS[index % TOPIC_COLORS.length]);
     }
   }
 
@@ -518,7 +624,7 @@
   }
 
   function resultsQuery(model) {
-    return new URLSearchParams({ model, period: $("#period-select").value, top_n: $("#topn-select").value });
+    return new URLSearchParams({ model, period: $("#period-select").value, top_n: $("#topn-select").value, scope: $("#scope-select").value });
   }
 
   // When the chosen model has nothing sorted yet, another model may have (a set sorted with the smaller model,
@@ -548,10 +654,13 @@
       renderComplaints(data);
       renderTrends(data);
       renderCoverage(data);
+      renderScope(data);
+      renderSummary(data);
       showSteps(true);
     } catch (problem) {
       if (problem.code === "offline") throw problem;
       if (quiet) return; // a refresh while sorting never replaces what is shown with an error
+      document.getElementById("results-scope").textContent = "";
       if (problem.code === "no_results" && !triedOthers) {
         const other = await modelWithResults();
         if (other) {
@@ -622,6 +731,7 @@
       model: $("#model-select").value,
       period: $("#period-select").value,
       top_n: $("#topn-select").value,
+      scope: $("#scope-select").value,
       writer_model: $("#sorter-select").value,
     });
     try {
@@ -764,7 +874,20 @@
 
   // ---------- is the AI model ready? ----------
 
+  function setScopeOptions(labelsSet) {
+    const select = document.getElementById("scope-select");
+    const wanted = labelsSet ? [...SCOPES, LABELLED_SCOPE] : SCOPES;
+    const chosen = select.value;
+    clear(select);
+    for (const scope of wanted) {
+      const option = el("option", { value: scope.value, text: scope.label });
+      if (scope.value === chosen) option.selected = true;
+      select.append(option);
+    }
+  }
+
   function setAmountOptions(labelsSet) {
+    setScopeOptions(labelsSet);
     const select = document.getElementById("amount-select");
     const wanted = labelsSet ? [...AMOUNTS, LABELLED_AMOUNT] : AMOUNTS;
     const chosen = select.value;
@@ -857,6 +980,12 @@
     if ([...select.options].some((option) => option.value === model)) select.value = model;
   }
 
+  // A sort of "a sample of 300" shows that same sample, so what you asked to sort is what you see.
+  function showResultsFor(scope) {
+    const select = $("#scope-select");
+    if ([...select.options].some((option) => option.value === scope)) select.value = scope;
+  }
+
   async function startSort() {
     const model = $("#sorter-select").value;
     const amount = [...AMOUNTS, LABELLED_AMOUNT].find((item) => item.value === $("#amount-select").value) || AMOUNTS[0];
@@ -865,6 +994,8 @@
       const request = Object.assign({ model }, amount.body);
       const status = await api("/sort", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
       showResultsFrom(model);
+      showResultsFor(amount.value);
+      fetchResults(true); // show the chosen comments now, not only when the sort finishes
       sortUi(status);
       sortTimer = setTimeout(pollSort, 800);
     } catch (problem) {
@@ -903,6 +1034,8 @@
       select.append(option);
     }
     document.getElementById("set-delete").hidden = data.active === "demo";
+    const open = datasetList.find((item) => item.id === data.active);
+    document.getElementById("start-brief").textContent = open ? open.name + (open.comments ? " · " + fmtInt(open.comments) + " comments" : "") : "";
   }
 
   async function loadDatasets() {
@@ -918,6 +1051,7 @@
     say("set-state", "", "");
     try {
       renderDatasets(await api("/datasets/" + encodeURIComponent(id) + "/activate", { method: "POST" }));
+      $("#scope-select").value = "all";
       resetReport();
       await refreshAll();
     } catch (problem) {
@@ -1007,7 +1141,7 @@
     const current = datasetList.find((item) => item.active);
     const lines = ["# FanVoice brief", ""];
     if (lastReport.synthetic) lines.push("> " + (lastReport.banner || "Synthetic data: not real-world results."), "");
-    if (current) lines.push("Comments: " + current.name, "");
+    if (current) lines.push("Comments: " + current.name + (SCOPE_NAMES[lastReport.scope] ? ", " + SCOPE_NAMES[lastReport.scope] : ""), "");
     for (const raw of String(lastReport.text).split("\n")) {
       const line = raw.trim();
       lines.push(!line || line.startsWith("- ") ? line : "## " + line);
@@ -1109,14 +1243,17 @@
     fillSelect($("#model-select"), RESULT_MODELS, RESULT_MODELS[0]);
     fillSelect($("#sorter-select"), SORT_MODELS, SORT_MODELS[0]);
     setAmountOptions(false);
-    for (const id of ["model-select", "period-select", "topn-select"]) {
+    for (const id of ["model-select", "period-select", "topn-select", "scope-select"]) {
       document.getElementById(id).addEventListener("change", () => {
+        // A brief written for other comments no longer matches what is on screen.
+        if (id === "scope-select") resetReport();
         loadResults().catch(goOffline);
       });
     }
     document.getElementById("refresh-button").addEventListener("click", refreshAll);
     document.getElementById("sort-button").addEventListener("click", startSort);
     document.getElementById("report-button").addEventListener("click", writeReport);
+    wireTabs();
     wireAdding();
     addReady();
     showState("report", "", "Click “Write the brief” to turn the counted numbers into a short report.");

@@ -181,7 +181,7 @@ Steps 7–9 need the hand-labelled comments. Until the 300 labels exist, test th
 
 ## Current status
 
-- [x] Build steps 1–13 built and tested (`backend/`, `frontend/`, 883 tests). The page is checked by hand in a browser, not by JS tests.
+- [x] Build steps 1–13 built and tested (`backend/`, `frontend/`, 933 tests). The page is checked by hand in a browser, not by JS tests.
 - [x] Hand labels frozen 2026-11-29: `data/labels.csv`, 199 comments of the synthetic set labelled by two people
       (agreement 78.9%, kappa 0.70; 42 disagreements settled together). Train, predict and score have run on them
       (synthetic data, so not real-world accuracy): `gemma4:e4b` 86.9% / macro-F1 0.84, logreg 85.4% / 0.77,

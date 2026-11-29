@@ -25,7 +25,7 @@ SECTIONS = ["hero", "groups", "complaints", "trends", "report", "scores", "cover
 CONTROLS = ["model-select", "period-select", "topn-select", "sorter-select", "amount-select", "sort-button",
             "refresh-button", "report-button", "backend-status", "model-status", "model-note", "synthetic-banner",
             "set-select", "set-delete", "set-state", "add-panel", "drop-zone", "file-input", "paste-box", "add-button",
-            "add-state", "download-button", "topics-note"]
+            "add-state", "download-button", "topics-note", "scope-select", "results-scope"]
 ROUTES = {"/sort", "/sort/status", "/results", "/report", "/score", "/status", "/datasets", "/datasets/", "/upload", "/paste"}
 
 
@@ -273,8 +273,14 @@ def test_the_page_says_why_the_add_button_is_off() -> None:
 # --- The restructured page: the answer first, developer controls under "Advanced" -----------------------------------
 
 
-def test_the_answer_comes_before_the_comments_panel() -> None:
-    assert HTML.index('<section id="hero"') < HTML.index('id="start"') < HTML.index('<section id="groups"')
+def test_the_answer_is_the_first_tab_and_the_only_panel_shown_to_start_with() -> None:
+    tabs = re.findall(r'<button type="button" class="tab" role="tab" id="tab-([a-z]+)"', HTML)
+    assert tabs == ["overview", "groups", "trends", "brief", "evaluation"]
+    assert not re.search(r'<div id="panel-overview"[^>]*hidden', HTML)
+    for name in tabs[1:]:
+        assert re.search(rf'<div id="panel-{name}"[^>]*hidden', HTML), name
+    overview = re.search(r'<div id="panel-overview".*?(?=<div id="panel-groups")', HTML, re.S).group(0)
+    assert 'id="hero"' in overview and 'id="summary"' in overview
 
 
 def test_the_developer_controls_are_under_advanced_and_the_simple_ones_are_not() -> None:
@@ -298,9 +304,11 @@ def test_before_anything_is_sorted_one_message_is_shown_instead_of_four_empty_se
     assert "!sorted" in JS and "DETAIL_SECTIONS" in JS
 
 
-def test_wide_screens_get_two_columns_and_phones_one() -> None:
-    assert "@media (min-width: 1000px)" in CSS and "grid-template-areas" in CSS and "position: sticky" in CSS
-    assert 'class="layout"' in HTML and 'class="side"' in HTML
+def test_wide_screens_get_a_setup_column_beside_the_results_and_phones_one_column() -> None:
+    assert "@media (min-width: 1000px)" in CSS and "grid-template-columns: 320px minmax(0, 1fr)" in CSS
+    assert "position: sticky" in CSS and ".side { order: 2;" in CSS
+    assert 'class="layout"' in HTML and 'class="side"' in HTML and 'class="content"' in HTML
+    assert HTML.index('class="side"') < HTML.index('class="content"'), "the setup column is the left one"
 
 
 def test_a_sort_switches_the_results_to_the_model_that_is_sorting() -> None:
@@ -354,3 +362,186 @@ def test_the_entrance_animation_does_not_hold_a_transform_that_would_block_the_h
 def test_a_chart_of_the_same_kind_is_updated_in_place_instead_of_destroyed() -> None:
     body = JS[JS.index("function drawChart"):JS.index("// ---------- rendering the results")]
     assert 'existing.update("none")' in body and body.index('existing.update("none")') < body.index(".destroy()")
+
+
+# --- Clearer counts, a summary, jump links, ranking note, evaluation terms ---------------------------------------------
+
+
+def test_every_section_sits_in_exactly_one_tab_panel_and_the_old_jump_links_are_gone() -> None:
+    assert 'id="section-nav"' not in HTML and "section-nav" not in JS
+    placement = {
+        "overview": ["hero", "summary"], "groups": ["groups", "complaints", "coverage"],
+        "trends": ["trends"], "brief": ["report"], "evaluation": ["scores"],
+    }
+    starts = {name: HTML.index(f'<div id="panel-{name}"') for name in placement}
+    ordered = sorted(starts, key=starts.get)
+    for index, name in enumerate(ordered):
+        end = starts[ordered[index + 1]] if index + 1 < len(ordered) else HTML.index("</main>")
+        panel = HTML[starts[name]:end]
+        for section_id in placement[name]:
+            assert f'<section id="{section_id}"' in panel, (name, section_id)
+    for section_id in SECTIONS:
+        assert HTML.count(f'<section id="{section_id}"') == 1, section_id
+
+
+def test_the_page_says_which_comments_the_numbers_are_about_using_the_backends_own_counts() -> None:
+    assert 'id="results-scope"' in HTML and "function renderScope(data)" in JS
+    for item in ("counted", "comments_in_table", "not_sorted"):
+        assert f'"{item}"' in JS, item
+    assert "not sorted by this model yet" in JS
+
+
+def test_the_sort_amount_is_explained_and_points_to_show_results_for() -> None:
+    assert "Sort how many?" in HTML and "sets how many comments the next sort does" in HTML
+    assert "the results then show that sample" in HTML and "Show results for" in HTML
+
+
+def test_there_is_a_summary_built_from_counted_data_only() -> None:
+    assert 'id="summary"' in HTML and "function renderSummary(data)" in JS
+    body = JS[JS.index("function renderSummary"):JS.index("function renderGroups")]
+    for field in ("data.top_requests", "data.most_complained", "coverageCount("):
+        assert field in body, field
+
+
+def test_the_ranking_note_matches_how_the_backend_ranks() -> None:
+    # counts.py ranks by comments, then likes, then name: likes only break a tie.
+    assert "ranked by how many fans asked for the topic" in HTML and "only break a tie" in HTML
+
+
+def test_the_trend_charts_show_fewer_date_labels() -> None:
+    assert "maxTicksLimit: 6" in JS and "autoSkip: true" in JS
+    assert "function shortDate(label)" in JS and "this.getLabelForValue(value)" in JS
+
+
+def test_the_groups_chart_has_a_key_that_explains_the_paler_mixed_language_part() -> None:
+    key = re.search(r'<p class="key">.*?</p>', HTML, re.S).group(0)
+    assert "mixed-language" in key.lower() and "paler" in key
+
+
+def test_the_evaluation_section_is_easy_to_find_and_explains_its_terms() -> None:
+    assert "How the sorting was evaluated" in HTML and ">Evaluation</button>" in HTML
+    glossary = re.search(r'<details class="glossary">.*?</details>', HTML, re.S).group(0)
+    for term in ("Macro-F1", "Cohen’s kappa", "Out-of-fold predictions", "Accuracy", "Baseline"):
+        assert term in glossary, term
+
+
+def test_the_made_up_data_reminder_sits_by_the_evaluation_and_follows_the_data_label() -> None:
+    assert re.search(r'id="scores-reminder"[^>]*hidden', HTML)
+    assert "not real-world accuracy" in HTML
+    assert 'getElementById("scores-reminder").hidden = false' in JS and 'getElementById("scores-reminder").hidden = true' in JS
+
+
+def test_the_comments_panel_can_be_folded_and_names_the_open_set() -> None:
+    assert re.search(r'<details id="comments-panel" class="fold" open>', HTML) and 'id="start-brief"' in HTML
+    assert "start-brief" in JS
+
+
+# --- Refinement: serif only where it belongs, calmer cards, clearer labels, FanVoice wording -------------------------------
+
+
+def test_the_serif_typeface_is_only_for_the_wordmark_and_the_top_result() -> None:
+    uses = [line.strip() for line in CSS.splitlines() if "var(--serif)" in line and not line.strip().startswith("--serif")]
+    assert len(uses) == 2, uses
+    assert any(line.startswith("h1 {") for line in uses) and any(".hero-card .topic" in line for line in uses)
+    assert not re.search(r"h2[^{]*\{[^}]*--serif", CSS)
+
+
+def test_only_the_top_result_keeps_a_strong_card_while_charts_and_tables_sit_on_the_page() -> None:
+    chart = re.search(r"^\.chart-card \{[^}]*\}", CSS, re.M).group(0)
+    table = re.search(r"^\.table-wrap \{[^}]*\}", CSS, re.M).group(0)
+    hero = re.search(r"^\.hero-card \{[^}]*\}", CSS, re.M | re.S).group(0)
+    for plain in (chart, table):
+        assert "background" not in plain and "box-shadow" not in plain
+    assert "box-shadow" in hero and "border: 1px solid var(--gold)" in hero
+
+
+def test_the_top_request_says_what_its_numbers_count() -> None:
+    assert "content-request comments about this topic" in JS and "likes on those comments" in JS
+    assert "of those comments are mixed-language" in JS
+    for old in ("fans asked for it", "likes on those requests"):
+        assert old not in JS, old
+
+
+def test_headings_and_controls_use_wording_that_belongs_to_fanvoice() -> None:
+    for old in ("What your audience says", "Complaint radar", "Over time</h2>", "At a glance", "What was counted", ">Period<", ">Top requests<"):
+        assert old not in HTML, old
+    for new in ("What fans are writing", "Where fans complain", "How it shifts over time", "Key numbers", "Comments to analyse",
+                "What the counts cover", "Group trends by", "Topics to show", "Sorting model", "Results from model"):
+        assert new in HTML, new
+
+
+def test_the_tables_next_to_the_trend_charts_use_the_charts_colours() -> None:
+    assert "if (column.dot) th.append(dot(column.dot))" in JS
+    assert 'plainTable("trend-table", trend, (key) => (key === "total" ? null : groupColor(key)))' in JS
+    assert "TOPIC_COLORS[index % TOPIC_COLORS.length]);" in JS and 'plainTable("topic-table", topics, (key, index)' in JS
+
+
+def test_the_honest_presentation_is_kept() -> None:
+    assert 'id="synthetic-banner"' in HTML and "Nothing here is sent to an outside service." in HTML
+    assert "not real-world accuracy" in HTML and "How the sorting was evaluated" in HTML
+
+
+# --- Show results for: the same comments the sorter picks ---------------------------------------------------------------
+
+
+def test_the_page_has_a_show_results_for_menu_next_to_the_scope_line() -> None:
+    assert re.search(r'<label>Show results for\s*<select id="scope-select"></select>', HTML)
+    assert HTML.index('id="scope-select"') < HTML.index('id="results-scope"') < HTML.index('id="ranking-note"')
+
+
+def test_the_menu_offers_the_same_choices_as_sort_how_many_and_the_labelled_ones_only_with_labels() -> None:
+    for value in ('"all"', '"random-300"', '"random-1000"', '"labelled"'):
+        assert f"value: {value}" in JS, value
+    assert "[...SCOPES, LABELLED_SCOPE] : SCOPES" in JS and "function setScopeOptions(labelsSet)" in JS
+    assert "setScopeOptions(labelsSet);" in JS
+
+
+def test_the_scope_is_sent_with_the_results_and_the_brief() -> None:
+    assert 'scope: $("#scope-select").value' in JS
+    assert JS.count('scope: $("#scope-select").value') == 2, "one for /results and one for /report"
+
+
+def test_sorting_a_sample_shows_that_sample_and_changing_the_menu_reloads_and_clears_the_brief() -> None:
+    assert "function showResultsFor(scope)" in JS and "showResultsFor(amount.value);" in JS
+    assert '"scope-select"]' in JS and 'if (id === "scope-select") resetReport();' in JS
+    assert '$("#scope-select").value = "all";' in JS, "a different comment set starts on all comments"
+
+
+def test_the_scope_line_names_the_sample_being_shown() -> None:
+    assert "SCOPE_NAMES[data.scope]" in JS and "the 300-comment sample" in JS and "the hand-labelled comments" in JS
+    assert "SCOPE_NAMES[lastReport.scope]" in JS, "the downloaded brief says which comments it covers"
+
+
+def test_starting_a_sort_shows_the_chosen_comments_straight_away() -> None:
+    assert "showResultsFor(amount.value);\n      fetchResults(true);" in JS
+
+
+# --- Tabs: a setup column and five panels ---------------------------------------------------------------------------
+
+
+def test_the_tab_bar_follows_the_tabs_pattern_and_is_hidden_until_something_is_sorted() -> None:
+    bar = re.search(r'<div id="tabs"[^>]*>', HTML).group(0)
+    assert 'role="tablist"' in bar and "hidden" in bar
+    assert HTML.count('role="tab"') == 5 and HTML.count('role="tabpanel"') == 5
+    assert HTML.count('aria-selected="true"') == 1
+    for name in ("overview", "groups", "trends", "brief", "evaluation"):
+        assert f'aria-controls="panel-{name}"' in HTML and f'aria-labelledby="tab-{name}"' in HTML
+    assert 'getElementById("tabs").hidden = !sorted' in JS and 'selectTab("overview");' in JS
+
+
+def test_tabs_switch_by_click_and_arrow_keys_and_charts_measure_themselves_again() -> None:
+    assert "function selectTab(name, focus)" in JS and "function wireTabs()" in JS and "wireTabs();" in JS
+    for key in ("ArrowRight", "ArrowLeft", "Home", "End"):
+        assert key in JS, key
+    assert "button.tabIndex = on ? 0 : -1;" in JS and "charts[id].resize()" in JS
+
+
+def test_the_ranking_rule_is_one_click_away_and_the_sort_note_is_short() -> None:
+    assert re.search(r'<details class="how-ranked">\s*<summary>How is this ranked\?</summary>', HTML)
+    note = re.search(r'<p class="note">This sets how many comments the next sort does.*?</p>', HTML, re.S).group(0)
+    assert len(note) < 260
+    assert "A few minutes for 300 comments" not in HTML
+
+
+def test_tab_buttons_do_not_grow_on_hover_like_the_other_buttons() -> None:
+    assert "button.tab:hover:not(:disabled) { transform: none; }" in CSS
