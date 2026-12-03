@@ -614,3 +614,52 @@ def test_discovery_needs_the_usual_columns():
     comments, results = topic_tables()
     with pytest.raises(ValueError, match="missing column"):
         counts.discover_topics(comments.drop(columns=["text"]), results, MODEL)
+
+
+# --- top complaints: the most-liked complaint comments ---------------------------------------------
+
+def test_top_complaints_match_hand_ranking(out):
+    # c04 has 1 like; c08 and c09 have 0, so the newer one (c09, 23 Sep) comes before c08 (22 Sep).
+    table = out["top_complaints"]
+    assert list(table.columns) == ["rank", "comment_id", "video_id", "video_title", "likes"]
+    assert table.to_dict("records") == [
+        {"rank": 1, "comment_id": "c04", "video_id": "v3", "video_title": "Studio tour", "likes": 1},
+        {"rank": 2, "comment_id": "c09", "video_id": "v3", "video_title": "Studio tour", "likes": 0},
+        {"rank": 3, "comment_id": "c08", "video_id": "v2", "video_title": "Excel basics", "likes": 0},
+    ]
+
+
+def test_top_complaints_stop_at_three_and_only_hold_complaints():
+    rows, results = [], []
+    for i, likes in enumerate([5, 50, 7, 9, 1]):
+        rows.append((f"k{i}", "v1", "V", "2026-09-07T10:00:00Z", "x", likes, False))
+        results.append((f"k{i}", COMPLAINT))
+    rows.append(("p0", "v1", "V", "2026-09-07T10:00:00Z", "x", 999, False))   # most likes, but praise
+    results.append(("p0", PRAISE))
+    result = build_counts(make_comments(rows), make_results(e4b=results, e2b=[]), MODEL)
+    assert list(result["top_complaints"]["comment_id"]) == ["k1", "k3", "k2"]
+    assert list(result["top_complaints"]["likes"]) == [50, 9, 7]
+
+
+def test_same_likes_and_same_date_fall_back_to_the_comment_id():
+    rows = [(cid, "v1", "V", "2026-09-07T10:00:00Z", "x", 2, False) for cid in ("b", "c", "a")]
+    results = make_results(e4b=[("b", COMPLAINT), ("c", COMPLAINT), ("a", COMPLAINT)], e2b=[])
+    result = build_counts(make_comments(rows), results, MODEL)
+    assert list(result["top_complaints"]["comment_id"]) == ["a", "b", "c"]
+
+
+def test_top_complaints_keep_complaints_with_no_date_or_video():
+    rows = [
+        ("d1", "", "", None, "x", 4, False),
+        ("d2", "v1", "V", "2026-09-07T10:00:00Z", "x", 1, False),
+    ]
+    results = make_results(e4b=[("d1", COMPLAINT), ("d2", COMPLAINT)], e2b=[])
+    result = build_counts(make_comments(rows), results, MODEL)
+    assert list(result["top_complaints"]["comment_id"]) == ["d1", "d2"]
+
+
+def test_no_complaints_gives_an_empty_table_with_its_columns():
+    rows = [("n1", "v1", "V", "2026-09-07T10:00:00Z", "x", 3, False)]
+    result = build_counts(make_comments(rows), make_results(e4b=[("n1", PRAISE)], e2b=[]), MODEL)
+    assert result["top_complaints"].empty
+    assert list(result["top_complaints"].columns) == ["rank", "comment_id", "video_id", "video_title", "likes"]

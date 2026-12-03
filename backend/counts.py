@@ -80,10 +80,13 @@ _WORD = re.compile(r"^[a-z0-9][a-z0-9+#.\-]*$")
 PERIODS: dict[str, str] = {"W": "W-SUN", "M": "M"}
 DEFAULT_TOP_N: int = 5
 MOST_COMPLAINED_N: int = 3
+TOP_COMPLAINTS_N: int = 3
 
 GROUP_COUNT_COLUMNS: list[str] = ["group", "count", "mixed", "not_mixed", "share_pct"]
 REQUEST_COLUMNS: list[str] = ["rank", "topic", "comments", "likes", "mixed"]
 VIDEO_COLUMNS: list[str] = ["video_id", "video_title", "comments", "complaints", "complaint_pct"]
+# No text column: main.py looks the text up by comment_id for these few rows only.
+TOP_COMPLAINT_COLUMNS: list[str] = ["rank", "comment_id", "video_id", "video_title", "likes"]
 
 _TRUE_WORDS: frozenset[str] = frozenset({"true", "1", "yes"})
 
@@ -107,7 +110,7 @@ def build_counts(comments: pd.DataFrame, results: pd.DataFrame, model: str,
     """Join comments to one model's groups and return every counted table.
 
     Keys: model, group_counts, top_requests, complaints_per_video,
-    most_complained, trend, topic_trend, coverage.
+    most_complained, top_complaints, trend, topic_trend, coverage.
     """
     topics = _check_topics(TOPIC_KEYWORDS if topics is None else topics)
     if period not in PERIODS:
@@ -139,6 +142,7 @@ def build_counts(comments: pd.DataFrame, results: pd.DataFrame, model: str,
         "top_requests": top_requests,
         "complaints_per_video": per_video,
         "most_complained": per_video.head(MOST_COMPLAINED_N).reset_index(drop=True),
+        "top_complaints": _top_complaints(table),
         "trend": trend,
         "topic_trend": topic_trend,
         "coverage": pd.DataFrame(
@@ -378,6 +382,25 @@ def _complaints_per_video(table: pd.DataFrame) -> tuple[pd.DataFrame, int]:
         ["complaints", "complaint_pct", "video_id"], ascending=[False, False, True]
     ).reset_index(drop=True)
     return per_video[VIDEO_COLUMNS], no_video_id
+
+
+def _top_complaints(table: pd.DataFrame, n: int = TOP_COMPLAINTS_N) -> pd.DataFrame:
+    """The complaints with the most likes. Ties: the newer comment first, then the comment id.
+
+    Every complaint can be listed, with or without a video or a date. No text column.
+    """
+    complaints = table[table["group"] == COMPLAINT_GROUP]
+    ranked = complaints.sort_values(
+        ["like_count", "published_at", "comment_id"], ascending=[False, False, True], na_position="last"
+    ).head(n)   # a complaint with no date goes after dated ones with the same likes
+    out = pd.DataFrame({
+        "rank": range(1, len(ranked) + 1),
+        "comment_id": ranked["comment_id"].astype(str).to_numpy(),
+        "video_id": ranked["video_id"].to_numpy(),
+        "video_title": ranked["video_title"].to_numpy(),
+        "likes": ranked["like_count"].astype(int).to_numpy(),
+    }, columns=TOP_COMPLAINT_COLUMNS)
+    return out.astype({"rank": int, "likes": int})
 
 
 def _trends(table: pd.DataFrame, matches: pd.DataFrame,

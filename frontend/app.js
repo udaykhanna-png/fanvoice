@@ -15,8 +15,17 @@
   const API_BASE = location.port === "8080" ? "http://" + API_HOST + ":8000" : "";
   const START_COMMAND = ".venv/bin/python -m backend.main";
 
-  const RESULT_MODELS = ["gemma4:e4b", "gemma4:e2b", "logreg", "xgboost"];
-  const SORT_MODELS = ["gemma4:e4b", "gemma4:e2b"];
+  // logreg sorts by default (open decision 4): a classical model trained on the hand labels, no AI model needed.
+  // The Gemma models can still sort, and only they write the brief.
+  const GEMMA_MODELS = ["gemma4:e4b", "gemma4:e2b"];
+  const SORT_MODELS = ["logreg", ...GEMMA_MODELS];
+  const RESULT_MODELS = [...SORT_MODELS, "xgboost"];
+  const SORTER_NOTES = {
+    logreg: "logreg is a classical model that learned from your hand labels. No AI model runs, so sorting is fast " +
+      "and your computer stays free. It learned from made-up demo comments, so its score is not real-world accuracy yet.",
+    "gemma4:e4b": "gemma4:e4b is the bigger local AI model. It is the most accurate, but it is slow and uses a lot of memory.",
+    "gemma4:e2b": "gemma4:e2b is the smaller local AI model: faster than gemma4:e4b, a little less accurate.",
+  };
   // What "How many" can ask the backend for. A random sample is the same every time (fixed seed).
   const AMOUNTS = [
     { value: "random-300", label: "A sample of 300 comments", body: { pick: "random", limit: 300 } },
@@ -263,16 +272,25 @@
 
   // ---------- tabs: the results are split into five panels ----------
 
-  const TAB_NAMES = ["overview", "groups", "trends", "brief", "evaluation"];
+  const TAB_NAMES = ["overview", "groups", "complaints", "trends", "brief", "evaluation"];
+
+  let currentTab = "overview";
 
   function selectTab(name, focus) {
     if (TAB_NAMES.indexOf(name) < 0) return;
+    // The new panel slides in from the side you are moving towards: from the right for a later tab, from the
+    // left for an earlier one (style.css; switched off when the computer asks for reduced motion).
+    const from = TAB_NAMES.indexOf(currentTab);
+    const to = TAB_NAMES.indexOf(name);
+    currentTab = name;
     for (const tab of TAB_NAMES) {
       const button = document.getElementById("tab-" + tab);
+      const panel = document.getElementById("panel-" + tab);
       const on = tab === name;
       button.setAttribute("aria-selected", String(on));
       button.tabIndex = on ? 0 : -1;
-      document.getElementById("panel-" + tab).hidden = !on;
+      if (on && to !== from) panel.dataset.enter = to > from ? "next" : "back";
+      panel.hidden = !on;
       if (on && focus) button.focus();
     }
     // A chart drawn while its panel was hidden has no size yet; ask each one to measure itself again.
@@ -295,8 +313,8 @@
     });
   }
 
-  const RESULT_SECTIONS = ["hero", "groups", "complaints", "trends", "coverage"];
-  const DETAIL_SECTIONS = ["summary", "groups", "complaints", "trends", "report", "scores", "coverage"];
+  const RESULT_SECTIONS = ["hero", "groups", "complaints", "top-complaints", "trends", "coverage"];
+  const DETAIL_SECTIONS = ["summary", "groups", "complaints", "top-complaints", "trends", "report", "scores", "coverage"];
 
   // The steps guide shows until something has been sorted. Until then only the "Make this next" box is shown,
   // with one message, instead of more empty sections.
@@ -501,13 +519,59 @@
     );
   }
 
+  // The fans' own words. Always set as plain text (textContent), never as HTML, so a comment cannot change the page.
+  function renderTopComplaints(data) {
+    const rows = data.top_complaints || [];
+    if (!rows.length) {
+      showState("top-complaints", "", "No complaints in these comments.");
+      return;
+    }
+    showBody("top-complaints");
+    const list = document.getElementById("top-complaints-list");
+    clear(list);
+    for (const row of rows) {
+      const where = row.video_title || row.video_id || "No video named";
+      list.append(el("li", { class: "quote" },
+        el("blockquote", { text: row.text }),
+        el("p", { class: "quote-meta", text: where + " · " + fmtInt(row.likes) + (row.likes === 1 ? " like" : " likes") })));
+    }
+  }
+
+  // With two or more videos, compare them. With one video (most files) or none named (pasted comments), a chart of
+  // one bar says nothing, so one line gives the complaint share instead. Every number comes from the backend.
   function renderComplaints(data) {
     const rows = data.complaints_per_video || [];
-    if (!rows.length) {
-      showState("complaints", "", "No videos to show yet.");
+    const line = document.getElementById("complaints-line");
+    const hint = document.getElementById("complaints-hint");
+    const detail = document.getElementById("complaints-detail");
+    if (rows.length < 2) {
+      let share, count, total, where;
+      if (rows.length === 1 && !coverageCount(data, "no_video_id")) {
+        [share, count, total] = [rows[0].complaint_pct, rows[0].complaints, rows[0].comments];
+        where = "of this video's comments are complaints";
+      } else {
+        const group = (data.group_counts || []).find((row) => row.group === data.complaint_group);
+        total = coverageCount(data, "counted");
+        if (!group || !total) {
+          showState("complaints", "", "No comments to show yet.");
+          return;
+        }
+        [share, count] = [group.share_pct, group.count];
+        where = "of these comments are complaints";
+      }
+      showBody("complaints");
+      detail.hidden = true;
+      clear(line);
+      line.append(el("strong", { text: fmtPercent(share) }), " " + where + " (" + fmtInt(count) + " of " + fmtInt(total) + ")",
+        rows.length === 1 ? el("span", { class: "stat-where", text: rows[0].video_title || rows[0].video_id }) : null);
+      line.hidden = false;
+      hint.hidden = false;
       return;
     }
     showBody("complaints");
+    line.hidden = true;
+    hint.hidden = true;
+    detail.hidden = false;
     const worst = new Set((data.most_complained || []).map((row) => row.video_id));
     drawChart("complaints-chart", {
       type: "bar",
@@ -537,6 +601,8 @@
       rows.map((row) => ({ ...row, _class: worst.has(row.video_id) ? "worst" : null })),
       "The most complained-about videos are in red.",
     );
+    // A chart drawn while it was hidden has no size yet.
+    if (charts["complaints-chart"]) charts["complaints-chart"].resize();
   }
 
   function lineDatasets(rows, colorFor, skip) {
@@ -652,6 +718,7 @@
       renderHero(data);
       renderGroups(data);
       renderComplaints(data);
+      renderTopComplaints(data);
       renderTrends(data);
       renderCoverage(data);
       renderScope(data);
@@ -732,8 +799,9 @@
       period: $("#period-select").value,
       top_n: $("#topn-select").value,
       scope: $("#scope-select").value,
-      writer_model: $("#sorter-select").value,
     });
+    // The brief is always written by a Gemma model: the one chosen for sorting, or the backend's default.
+    if (GEMMA_MODELS.includes($("#sorter-select").value)) query.set("writer_model", $("#sorter-select").value);
     try {
       const data = await api("/report?" + query.toString());
       applyLabel(data);
@@ -903,12 +971,15 @@
     const pill = document.getElementById("model-status");
     const note = document.getElementById("model-note");
     applyLabel(status);
+    const sorter = status.default_sort_model || status.default_model;
     if (status.can_sort) {
-      pill.textContent = "AI model ready: " + status.default_model;
+      pill.textContent = "Sorter ready: " + sorter;
       pill.className = "pill ok";
-      note.hidden = true;
+      // logreg sorts without the AI model, but the brief still needs it: say so when it is off.
+      note.textContent = status.message;
+      note.hidden = status.brief_ready !== false;
     } else {
-      pill.textContent = "AI model not ready";
+      pill.textContent = "Sorter not ready";
       pill.className = "pill bad";
       note.textContent = status.message + " Showing saved results still works.";
       note.hidden = false;
@@ -922,7 +993,7 @@
     } catch (problem) {
       if (problem.code === "offline") throw problem;
       const pill = document.getElementById("model-status");
-      pill.textContent = "AI model: unknown";
+      pill.textContent = "Sorter: unknown";
       pill.className = "pill";
     }
   }
@@ -1197,7 +1268,7 @@
 
   function goOffline() {
     setBackend(false, "Backend not running");
-    document.getElementById("model-status").textContent = "AI model: unknown";
+    document.getElementById("model-status").textContent = "Sorter: unknown";
     document.getElementById("model-status").className = "pill";
     allResultStates("error", "The backend is not running.");
     showState("scores", "error", "The backend is not running.");
@@ -1225,6 +1296,10 @@
     }
   }
 
+  function showSorterNote() {
+    document.getElementById("sorter-note").textContent = SORTER_NOTES[$("#sorter-select").value] || "";
+  }
+
   function fillSelect(select, values, selected) {
     for (const value of values) {
       const option = el("option", { value, text: value });
@@ -1242,6 +1317,8 @@
     });
     fillSelect($("#model-select"), RESULT_MODELS, RESULT_MODELS[0]);
     fillSelect($("#sorter-select"), SORT_MODELS, SORT_MODELS[0]);
+    showSorterNote();
+    $("#sorter-select").addEventListener("change", showSorterNote);
     setAmountOptions(false);
     for (const id of ["model-select", "period-select", "topn-select", "scope-select"]) {
       document.getElementById(id).addEventListener("change", () => {

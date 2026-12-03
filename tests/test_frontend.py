@@ -220,8 +220,42 @@ def test_the_numbers_refresh_while_sorting_without_replacing_them_with_errors() 
     assert "function loadResults() {\n    return fetchResults(false);" in JS
 
 
-def test_the_page_says_when_the_ai_model_is_not_ready() -> None:
-    assert "AI model not ready" in JS and "Showing saved results still works." in JS
+def test_the_page_says_when_the_sorter_is_not_ready() -> None:
+    assert "Sorter not ready" in JS and "Showing saved results still works." in JS
+
+
+# --- logreg is the default sorter (open decision 4, 2026-11-29) -------------------------------------------------
+
+
+def _js_list(name: str) -> str:
+    match = re.search(rf"const {name} = (\[[^\]]*\]);", JS)
+    assert match, name
+    return match.group(1)
+
+
+def test_logreg_is_first_in_both_model_menus_so_it_is_the_default() -> None:
+    assert _js_list("SORT_MODELS") == '["logreg", ...GEMMA_MODELS]'
+    assert _js_list("RESULT_MODELS") == '[...SORT_MODELS, "xgboost"]'
+    assert _js_list("GEMMA_MODELS") == '["gemma4:e4b", "gemma4:e2b"]'
+    assert 'fillSelect($("#sorter-select"), SORT_MODELS, SORT_MODELS[0])' in JS
+    assert 'fillSelect($("#model-select"), RESULT_MODELS, RESULT_MODELS[0])' in JS
+
+
+def test_the_brief_is_only_ever_written_by_a_gemma_model() -> None:
+    assert 'writer_model: $("#sorter-select").value' not in JS
+    assert 'if (GEMMA_MODELS.includes($("#sorter-select").value)) query.set("writer_model"' in JS
+
+
+def test_the_page_explains_the_chosen_sorter_and_that_logregs_score_is_not_real_world() -> None:
+    assert 'id="sorter-note"' in HTML
+    assert "No AI model runs" in JS and "not real-world accuracy yet" in JS
+    assert '$("#sorter-select").addEventListener("change", showSorterNote)' in JS
+    assert "Sorting uses logreg" in HTML
+
+
+def test_the_status_pill_names_the_sorter_and_warns_when_the_brief_cannot_be_written() -> None:
+    assert '"Sorter ready: " + sorter' in JS
+    assert "status.default_sort_model" in JS and "status.brief_ready" in JS
 
 
 # --- Adding your own comments, switching sets, downloading the brief --------------------------------------------
@@ -275,7 +309,7 @@ def test_the_page_says_why_the_add_button_is_off() -> None:
 
 def test_the_answer_is_the_first_tab_and_the_only_panel_shown_to_start_with() -> None:
     tabs = re.findall(r'<button type="button" class="tab" role="tab" id="tab-([a-z]+)"', HTML)
-    assert tabs == ["overview", "groups", "trends", "brief", "evaluation"]
+    assert tabs == ["overview", "groups", "complaints", "trends", "brief", "evaluation"]
     assert not re.search(r'<div id="panel-overview"[^>]*hidden', HTML)
     for name in tabs[1:]:
         assert re.search(rf'<div id="panel-{name}"[^>]*hidden', HTML), name
@@ -522,9 +556,9 @@ def test_starting_a_sort_shows_the_chosen_comments_straight_away() -> None:
 def test_the_tab_bar_follows_the_tabs_pattern_and_is_hidden_until_something_is_sorted() -> None:
     bar = re.search(r'<div id="tabs"[^>]*>', HTML).group(0)
     assert 'role="tablist"' in bar and "hidden" in bar
-    assert HTML.count('role="tab"') == 5 and HTML.count('role="tabpanel"') == 5
+    assert HTML.count('role="tab"') == 6 and HTML.count('role="tabpanel"') == 6
     assert HTML.count('aria-selected="true"') == 1
-    for name in ("overview", "groups", "trends", "brief", "evaluation"):
+    for name in ("overview", "groups", "complaints", "trends", "brief", "evaluation"):
         assert f'aria-controls="panel-{name}"' in HTML and f'aria-labelledby="tab-{name}"' in HTML
     assert 'getElementById("tabs").hidden = !sorted' in JS and 'selectTab("overview");' in JS
 
@@ -545,3 +579,51 @@ def test_the_ranking_rule_is_one_click_away_and_the_sort_note_is_short() -> None
 
 def test_tab_buttons_do_not_grow_on_hover_like_the_other_buttons() -> None:
     assert "button.tab:hover:not(:disabled) { transform: none; }" in CSS
+
+
+# --- Top 3 complaints: the fans' own words ---------------------------------------------------------------------
+
+
+def test_there_is_a_top_complaints_card_next_to_where_fans_complain() -> None:
+    assert 'id="top-complaints"' in HTML and 'id="top-complaints-list"' in HTML
+    assert HTML.index('id="complaints"') < HTML.index('id="top-complaints"')
+    assert "Top 3 complaints" in HTML and "no usernames" in HTML
+    assert '"top-complaints"' in JS.split("const RESULT_SECTIONS")[1].split(";")[0]
+    assert "renderTopComplaints(data);" in JS
+
+
+def test_complaint_text_is_only_ever_set_as_plain_text() -> None:
+    body = JS.split("function renderTopComplaints")[1].split("\n  }\n")[0]
+    assert 'el("blockquote", { text: row.text })' in body
+    assert "innerHTML" not in body and "insertAdjacentHTML" not in body
+    assert "No complaints in these comments." in body
+
+
+def test_complaints_have_their_own_tab_right_after_what_fans_write() -> None:
+    assert '>Major complaints</button>' in HTML
+    assert HTML.index('id="tab-groups"') < HTML.index('id="tab-complaints"') < HTML.index('id="tab-trends"')
+    panel = re.search(r'<div id="panel-complaints".*?(?=<div id="panel-trends")', HTML, re.S).group(0)
+    assert 'id="complaints"' in panel and 'id="top-complaints"' in panel
+    groups = re.search(r'<div id="panel-groups".*?(?=<div id="panel-complaints")', HTML, re.S).group(0)
+    assert 'id="complaints"' not in groups and 'id="coverage"' in groups
+
+
+def test_one_video_or_none_gets_a_line_instead_of_a_one_bar_chart() -> None:
+    body = JS.split("function renderComplaints")[1].split("\n  function ")[0]
+    assert "rows.length < 2" in body and "detail.hidden = true" in body and "detail.hidden = false" in body
+    assert "of this video's comments are complaints" in body and "of these comments are complaints" in body
+    assert "data.complaint_group" in body          # the group name comes from the backend
+    assert 'id="complaints-line"' in HTML and 'id="complaints-detail"' in HTML
+    assert "two or more videos" in HTML
+
+
+def test_switching_tabs_slides_the_new_panel_in_from_the_direction_of_travel() -> None:
+    body = JS.split("function selectTab")[1].split("\n  }\n")[0]
+    assert 'panel.dataset.enter = to > from ? "next" : "back"' in body
+    assert "to !== from" in body                      # clicking the open tab again does not animate
+    motion = CSS.split("@media (prefers-reduced-motion: no-preference)")[-1]
+    assert '.tabpanel[data-enter="next"] { animation: panel-next' in motion
+    assert '.tabpanel[data-enter="back"] { animation: panel-back' in motion
+    assert "@keyframes panel-next" in CSS and "@keyframes panel-back" in CSS
+    # people who ask their computer for reduced motion get no animation at all
+    assert "*, *::before, *::after { animation: none !important; transition: none !important; }" in CSS

@@ -23,7 +23,7 @@ If this file and `RULES.md` ever disagree, follow `RULES.md` and tell me so I ca
 ```
 CSV/Excel file → collector → sorter (via ai.py → Ollama) ─┐
                            └→ ML models (logreg, XGBoost) ─┴→ counts → report → API (main.py) → frontend
-                                  (comparison baselines; score.py compares all models)
+                                  (logreg sorts by default; score.py compares all models)
 ```
 
 Folders: `backend/ml/` holds the classical ML files (built before the AI part). The Gemma files (`ai.py`,
@@ -38,7 +38,7 @@ Folders: `backend/ml/` holds the classical ML files (built before the AI part). 
 | `backend/ml/features.py` | Text to numbers: TF-IDF (words and characters) plus a few simple features |
 | `backend/ml/train.py` | Train and cross-validate logistic regression and XGBoost on the hand labels, save models |
 | `backend/ml/predict.py` | Load our own saved model, give each comment a group, write to `data/results.csv` |
-| `backend/counts.py` | Pandas counting: groups, top requests, complaints per video, trends |
+| `backend/counts.py` | Pandas counting: groups, top requests, complaints per video, the 3 most-liked complaints, trends |
 | `backend/report.py` | AI writes the report from counted tables only, numbers checked |
 | `backend/score.py` | Compare every model (Gemma e4b, e2b, logreg, XGBoost) with the hand labels, human agreement |
 | `backend/synth.py` | Make synthetic test comments with planted answers |
@@ -111,8 +111,8 @@ Pin all versions in `requirements.txt`. Ask before adding any other library (for
 8. Plan first, wait for approval, then code. One file or module per session.
 9. **ML rules (full list in `RULES.md`):** fit vectorisers on training folds only, score only out-of-fold, never train
    or score on `data/synth/intended.csv`, report per-group precision, recall and F1 and macro-F1 (not just accuracy),
-   fix the random seeds, tune only inside the folds, and load only model files we trained ourselves. ML models are
-   comparison baselines and never count or write the report.
+   fix the random seeds, tune only inside the folds, and load only model files we trained ourselves. logreg is the
+   default sorter (decision 4); ML models never count or write the report.
 
 ## Synthetic data
 
@@ -166,7 +166,11 @@ Steps 7–9 need the hand-labelled comments. Until the 300 labels exist, test th
 2. **Settled 2026-11-27:** keyword topics, plain pandas, in `counts.py` (`TOPIC_KEYWORDS`). Keywords come from
    `docs/synth_plan.md`.
 3. **Settled 2026-11-28:** `gemma4:e4b` is the bigger model, `gemma4:e2b` the smaller one (`ollama list`).
-4. Does an ML model ever replace Gemma in `/sort`? Default: no. Decide only after `score.py` shows the results.
+4. **Settled 2026-11-29 (CS partner; BBA partner to confirm):** `logreg` is the default sorter for `/sort` and the
+   page, because it scored close to `gemma4:e4b` (85.4% against 86.9%) and runs with no AI model, so the laptop does not
+   lag. The Gemma models can still be chosen to sort, and only Gemma writes the brief. `FANVOICE_SORT_MODEL` changes the
+   default. Its score so far is on synthetic comments only; retrain and rescore on real hand-labelled comments before
+   claiming real-world accuracy.
 
 ## Setup notes
 

@@ -86,7 +86,7 @@
           </label>
           <button id="sort-button" type="button" class="primary">Sort my comments</button>
         </div>
-        <p class="note">This sets how many comments the next sort does, and the results then show that sample. Change what is shown with “Show results for”. The smaller, faster AI model is under Advanced.</p>
+        <p class="note">This sets how many comments the next sort does, and the results then show that sample. Change what is shown with “Show results for”. Sorting uses logreg, a fast model trained on your hand labels; the Gemma AI models are under Advanced.</p>
         <div id="sort-progress" class="progress" hidden>
           <div class="bar"><span id="sort-progress-fill"></span></div>
           <p id="sort-progress-text" aria-live="polite"></p>
@@ -114,6 +114,7 @@
               </select>
             </label>
           </div>
+          <p id="sorter-note" class="note" aria-live="polite"></p>
           <button id="refresh-button" type="button" class="ghost">Refresh</button>
         </details>
       </section>
@@ -123,6 +124,7 @@
     <div id="tabs" class="tabs" role="tablist" aria-label="Results" hidden>
       <button type="button" class="tab" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Make this next</button>
       <button type="button" class="tab" role="tab" id="tab-groups" aria-controls="panel-groups" aria-selected="false" tabindex="-1">What fans write</button>
+      <button type="button" class="tab" role="tab" id="tab-complaints" aria-controls="panel-complaints" aria-selected="false" tabindex="-1">Major complaints</button>
       <button type="button" class="tab" role="tab" id="tab-trends" aria-controls="panel-trends" aria-selected="false" tabindex="-1">Trends</button>
       <button type="button" class="tab" role="tab" id="tab-brief" aria-controls="panel-brief" aria-selected="false" tabindex="-1">Brief</button>
       <button type="button" class="tab" role="tab" id="tab-evaluation" aria-controls="panel-evaluation" aria-selected="false" tabindex="-1">Evaluation</button>
@@ -161,18 +163,30 @@
             <div class="table-wrap"><table id="groups-table"></table></div>
           </div>
         </section>
-        <section id="complaints" class="block" aria-labelledby="complaints-title">
-          <h2 id="complaints-title">Where fans complain</h2>
-          <div class="state" data-state></div>
-          <div class="two" data-body>
-            <figure class="chart-card"><div class="chart-wrap tall"><canvas id="complaints-chart" role="img" aria-label="Share of each video's comments that are complaints"></canvas></div></figure>
-            <div class="table-wrap"><table id="complaints-table"></table></div>
-          </div>
-        </section>
         <section id="coverage" class="block" aria-labelledby="coverage-title">
           <h2 id="coverage-title">What the counts cover</h2>
           <div class="state" data-state></div>
           <div class="table-wrap" data-body><table id="coverage-table"></table></div>
+        </section>
+    </div>
+    <div id="panel-complaints" class="tabpanel" role="tabpanel" aria-labelledby="tab-complaints" hidden>
+        <section id="complaints" class="block" aria-labelledby="complaints-title">
+          <h2 id="complaints-title">Where fans complain</h2>
+          <div class="state" data-state></div>
+          <div data-body>
+            <p id="complaints-line" class="stat-line" hidden></p>
+            <p id="complaints-hint" class="note" hidden>Add comments from two or more videos to see which video gets the most complaints.</p>
+            <div id="complaints-detail" class="two">
+              <figure class="chart-card"><div class="chart-wrap tall"><canvas id="complaints-chart" role="img" aria-label="Share of each video's comments that are complaints"></canvas></div></figure>
+              <div class="table-wrap"><table id="complaints-table"></table></div>
+            </div>
+          </div>
+        </section>
+        <section id="top-complaints" class="block" aria-labelledby="top-complaints-title">
+          <h2 id="top-complaints-title">Top 3 complaints</h2>
+          <p class="note">The complaints with the most likes, in the fans' own words (shortened if long, no usernames).</p>
+          <div class="state" data-state></div>
+          <ol id="top-complaints-list" class="quotes" data-body></ol>
         </section>
     </div>
     <div id="panel-trends" class="tabpanel" role="tabpanel" aria-labelledby="tab-trends" hidden>

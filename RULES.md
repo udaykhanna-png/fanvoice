@@ -137,7 +137,7 @@
 - Call `ai.py` or `sorter.py`.
 - Drop rows silently. If rows are excluded, return the count excluded.
 
-**Output:** a dictionary of small tables (group counts, top requests, complaints per video, trend).
+**Output:** a dictionary of small tables (group counts, top requests, complaints per video, the 3 most-liked complaints by comment id with no text, trend).
 
 **Tests:** a hand-made table gives hand-checked counts; with the synthetic data, the planted top requests and the planted complaint spike are found.
 
@@ -186,7 +186,7 @@
 
 ## ML rules (`backend/ml/`) **(added)**
 
-**Role.** Logistic regression (scikit-learn) and XGBoost are **comparison models**. They show whether the Gemma sorter is actually better than a simple model. They do not replace Gemma in `POST /sort` unless the team decides so after seeing the results. Both train and run locally.
+**Role (changed 2026-11-29, open decision 4).** **Logistic regression is the default sorter** in `POST /sort` and on the page: it scored close to Gemma `e4b` on the hand labels and needs no AI model, so sorting does not slow the laptop. The Gemma models can still be chosen to sort. XGBoost stays a **comparison model** only. Both train and run locally. Until logreg has been trained and scored on real hand-labelled comments, its accuracy is synthetic-only and is labelled so on the page.
 
 ### ML global rules
 
@@ -295,6 +295,7 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 - **(added)** `POST /sort` can pick the comments: `pick` is `first` (default), `random` (needs `limit`; same sample every time, fixed seed) or `labelled` (only comments that have a row in the hand labels file; read through `score.py`, which refuses the answer key; never changes the labels). Sorting a sample does not edit the labels and is not a "look at the AI's answers" step.
 - **(added)** Serve the page: `GET /` and one exact `GET` route for each `.html`, `.js`, `.css` and `.md` file inside `frontend/` (no catch-all, no folder listing, no hidden files, no symlinks, never `data/`). The page and the API then share one address, `http://127.0.0.1:8000`; a `POST /sort` is accepted from that same address or from the old `:8080` page.
 - **(added)** Setting `FANVOICE_SORT_WORKERS` (default 1, see the sorter section).
+- **(added 2026-11-29)** `POST /sort` takes `model=logreg|gemma4:e4b|gemma4:e2b`. With no model it uses `FANVOICE_SORT_MODEL` (default `logreg`); `GET /results` and `GET /report` count that model's groups by default. A logreg sort loads `models/logreg.joblib` once through `ml/predict.py` (which checks it is our own file) and never calls `ai.py`; a missing or damaged model fails the sort with the command to retrain. The report is still written only by a Gemma model (`writer_model` refuses `logreg`). `GET /status` says whether the trained logreg model is there and, separately, whether the brief can be written (`brief_ready`).
 - **(added)** Comment sets: `GET /datasets`, `POST /upload?name=...&synthetic=true|false` (the body is the file), `POST /paste` (JSON), `POST /datasets/<id>/activate`, `DELETE /datasets/<id>`. Everything else (`/sort`, `/results`, `/report`, `/status`, `/score`) works on the set that is active, which is the demo after every restart. Adding, switching or deleting is refused (409) while a sort runs. These routes accept a request only from the page's own address (or the old `:8080` page, except `DELETE`, which CORS does not allow). `/upload` and `/paste` take bigger bodies than the 4 KB of the other routes, each with its own limit. The old rule "never take a file from a request" is now: **never take a path**; the bytes go through `datasets.py`.
 - **(added)** `GET /results` says in `topics_note` when the topics were found automatically (see `counts.py`).
 - **(added)** `GET /results` and `GET /report` take `scope=all|random-300|random-1000|labelled` (default `all`). A scope cuts the comments and their results down to the same fixed sample `POST /sort` picks (or to the hand-labelled comments) before the same counting runs, so the counts, the coverage table and the brief describe the same comments. The brief cache key includes the scope. A scope never changes a saved file.
@@ -305,7 +306,7 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 
 **Never**
 - Call the AI directly. It goes through `sorter.py`, `report.py` and `ai.py`.
-- Return usernames or raw data.
+- Return usernames or raw data. **(changed 2026-11-29)** One exception for comment text: `GET /results` sends `top_complaints`, the text of at most 3 complaint comments (ranked by likes in `counts.py`, which itself returns no text), cut to 280 characters, from the collector's cleaned text (no usernames, @mentions as @user). No other route or field returns comment text.
 - Run on any address except localhost.
 
 **Output:** JSON.
@@ -421,4 +422,4 @@ flag, counts) so `score.py` can refuse predictions made from other labels. They 
 1. **Who writes the synthetic comments?** **Settled 2026-11-28:** hand-written templates and phrase lists in plain Python, with a fixed seed (`docs/synth_plan.md`).
 2. **How are "similar requests" grouped** for the top-5 list? **Settled 2026-11-27:** keyword topics in plain pandas (`TOPIC_KEYWORDS` in `counts.py`).
 3. **Is `gemma4:e4b` the "bigger" model for the comparison?** **Settled 2026-11-28:** yes; `gemma4:e2b` is the smaller one.
-4. **Does an ML model ever replace Gemma in `/sort`?** Default: no. Decide after `score.py` shows the results.
+4. **Does an ML model ever replace Gemma in `/sort`?** **Settled 2026-11-29 (CS partner; BBA partner to confirm):** yes, `logreg` is the default sorter; Gemma stays available and still writes the report.

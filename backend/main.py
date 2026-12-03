@@ -9,14 +9,21 @@ Routes (JSON in, JSON out, every body checked by a Pydantic model):
     GET  /datasets      the demo comments and the sets that were added; POST /upload, POST /paste add one
                         (always saying real or synthetic); POST /datasets/<id>/activate shows one;
                         DELETE /datasets/<id> removes one (never the demo)
-    GET  /status        can sorting start? Is the AI model there? (ai.py checks; no prompt is sent)
+    GET  /status        can sorting start? Is the trained logreg model there? Is the AI model there?
+                        (ai.py checks the model server; no prompt is sent)
     GET  /              the web page itself (the files in frontend/), so one address does everything
 
+Who sorts (open decision 4, settled 2026-11-29): the trained logreg model by default, through ml/predict.py,
+with no AI model involved. The Gemma models can still sort when chosen, through sorter.py. Only Gemma writes
+the report.
+
 What this file never does:
-    * talk to the AI itself. Sorting goes through sorter.py, the report through report.py.
+    * talk to the AI itself. Gemma sorting goes through sorter.py, the report through report.py.
     * counting, ranking or arithmetic. That is counts.py.
     * return comment text, usernames or raw rows. Response models list their fields one by one,
-      so anything else is dropped, and error messages never hold comment text.
+      so anything else is dropped, and error messages never hold comment text. The one exception:
+      GET /results quotes the few most-liked complaints (top_complaints, at most 3, cut to 280
+      characters), from the collector's cleaned text, which has no usernames and @user for mentions.
     * take a file path from a request. The comments file is a setting, or a set added through datasets.py
       (the body of /upload is the file's bytes; its name is only used for the ending and a display name).
     * read the synthetic generator's answer key. It never opens the hand labels itself either:
@@ -33,7 +40,8 @@ Settings come from the environment or the project's .env file (all optional):
     FANVOICE_SORT_WORKERS       comments sent to the model at once       default 1 (see RULES.md before raising it)
     FANVOICE_FRONTEND_ORIGINS   comma list of local frontend origins   default 127.0.0.1:8080, localhost:8080
     FANVOICE_PORT               port for `python -m backend.main`      default 8000
-    FANVOICE_MODEL              the Gemma model (read by ai.py)
+    FANVOICE_MODEL              the Gemma model (read by ai.py); it writes the report
+    FANVOICE_SORT_MODEL         who sorts when the request names no model  default logreg
 
 Run (one worker only, because the sort job lives in memory), then open http://127.0.0.1:8000:
     .venv/bin/python -m backend.main          add --open to open the browser for you
@@ -86,9 +94,17 @@ DEFAULT_COMMENTS_FILE: str = "sample_synth.csv"
 RESULTS_FILE: str = "results.csv"
 OOF_FILE: str = "oof_predictions.csv"  # out-of-fold predictions written by backend/ml/train.py
 
-# Gemma models can sort and write. The ML models only appear in the results file.
-SORT_MODELS: tuple[str, ...] = tuple(ai.ALLOWED_MODELS)
-RESULT_MODELS: tuple[str, ...] = (*SORT_MODELS, "logreg", "xgboost")
+MODELS_DIR: Path = Path(__file__).resolve().parent.parent / "models"   # where ml/train.py saves its models
+
+# Who may sort: the trained logreg model (the default, open decision 4) and the Gemma models.
+# Only Gemma writes the report. xgboost only appears in the results file (ml/predict.py run by hand).
+GEMMA_MODELS: tuple[str, ...] = tuple(ai.ALLOWED_MODELS)
+ML_SORT_MODELS: tuple[str, ...] = ("logreg",)
+SORT_MODELS: tuple[str, ...] = (*ML_SORT_MODELS, *GEMMA_MODELS)
+RESULT_MODELS: tuple[str, ...] = (*SORT_MODELS, "xgboost")
+DEFAULT_SORT_MODEL: str = "logreg"
+SORT_MODEL_ENV_VAR: str = "FANVOICE_SORT_MODEL"
+TRAIN_COMMAND: str = ".venv/bin/python -m backend.ml.train"
 PERIODS: tuple[str, ...] = tuple(counts.PERIODS)
 
 MAX_TOP_N: int = 50
@@ -97,10 +113,12 @@ MAX_BODY_BYTES: int = 4096
 BODY_LIMITS: dict[str, int] = {"/upload": datasets.MAX_UPLOAD_BYTES, "/paste": datasets.MAX_PASTE_CHARS * 4 + 4096}
 MAX_COMMENTS_PER_SORT: int = 20_000
 SORT_CHUNK_SIZE: int = 25
+ML_CHUNK_SIZE: int = 500        # logreg answers in milliseconds, so bigger chunks mean fewer file writes
 REPORT_CACHE_SIZE: int = 8
 RESULTS_READ_ATTEMPTS: int = 3
 RESULTS_RETRY_SECONDS: float = 0.2
 MAX_MESSAGE_CHARS: int = 400
+MAX_QUOTE_CHARS: int = 280      # the longest complaint quote GET /results sends
 
 CHECK_NOTE: str = (
     "Every number in this report was found in the counted tables. That does not prove it is "
@@ -157,6 +175,7 @@ class Settings(BaseModel):
     synthetic: bool = True
     sort_workers: int = Field(default=1, ge=1, le=sorter.MAX_WORKERS)
     frontend_dir: Path = FRONTEND_DIR
+    models_dir: Path = MODELS_DIR
     frontend_origins: tuple[str, ...] = DEFAULT_ORIGINS
     port: int = Field(default=DEFAULT_PORT, ge=1024, le=65535)
 
@@ -236,6 +255,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             raise SettingsError(
                 f"FANVOICE_SORT_WORKERS must be a whole number. Got {env['FANVOICE_SORT_WORKERS']!r}."
             ) from None
+    sort_model = env.get(SORT_MODEL_ENV_VAR, "").strip()
+    if sort_model and sort_model not in SORT_MODELS:
+        raise SettingsError(f"{SORT_MODEL_ENV_VAR} must be one of: {', '.join(SORT_MODELS)}. Got {sort_model!r}.")
     if env.get("FANVOICE_PORT", "").strip():
         try:
             values["port"] = int(env["FANVOICE_PORT"])
@@ -257,7 +279,8 @@ class SortRequest(BaseModel):
     """Body of POST /sort. Both fields are optional."""
     model_config = ConfigDict(extra="forbid")
 
-    model: str | None = Field(default=None, description="Gemma model that sorts. Default: the FANVOICE_MODEL setting.")
+    model: str | None = Field(default=None, description="Who sorts: logreg or a Gemma model. "
+                                                       "Default: the FANVOICE_SORT_MODEL setting (logreg).")
     limit: int | None = Field(default=None, ge=1, le=MAX_COMMENTS_PER_SORT,
                               description="How many comments to sort (the first N, or N picked at random).")
     pick: SortPick = Field(
@@ -276,7 +299,8 @@ class ResultsQuery(BaseModel):
     """Query of GET /results."""
     model_config = ConfigDict(extra="forbid")
 
-    model: str | None = Field(default=None, description="Whose groups to count. Default: the FANVOICE_MODEL setting.")
+    model: str | None = Field(default=None, description="Whose groups to count. "
+                                                       "Default: the FANVOICE_SORT_MODEL setting (logreg).")
     period: Literal["W", "M"] = "W"
     top_n: int = Field(default=counts.DEFAULT_TOP_N, ge=1, le=MAX_TOP_N)
     scope: ResultScope = Field(
@@ -297,7 +321,7 @@ class ReportQuery(ResultsQuery):
     @field_validator("writer_model")
     @classmethod
     def _writer_model(cls, value: str | None) -> str | None:
-        return _check_model(value, SORT_MODELS)
+        return _check_model(value, GEMMA_MODELS)
 
 
 def _check_model(value: str | None, allowed: tuple[str, ...]) -> str | None:
@@ -339,6 +363,15 @@ class VideoRow(BaseModel):
     complaint_pct: float
 
 
+class TopComplaintRow(BaseModel):
+    """One of the most-liked complaints. The only comment text the API sends, cut to MAX_QUOTE_CHARS."""
+    rank: int
+    video_id: str
+    video_title: str
+    likes: int
+    text: str
+
+
 class CoverageRow(BaseModel):
     item: str
     count: int
@@ -354,6 +387,8 @@ class ResultsResponse(DataLabel):
     top_requests: list[TopRequestRow]
     complaints_per_video: list[VideoRow]
     most_complained: list[VideoRow]
+    top_complaints: list[TopComplaintRow] = []
+    complaint_group: str = counts.COMPLAINT_GROUP   # so the page never types a group name
     trend: list[dict[str, str | int]]
     topic_trend: list[dict[str, str | int]]
     coverage: list[CoverageRow]
@@ -455,7 +490,9 @@ class StatusResponse(DataLabel):
     """Whether sorting can work right now, in one plain sentence. No comment text."""
     can_sort: bool
     model_server_running: bool
-    default_model: str | None = None
+    default_model: str | None = None        # the Gemma model that writes the report
+    default_sort_model: str = DEFAULT_SORT_MODEL
+    brief_ready: bool = False               # can the Gemma model write the report right now?
     models: list[ModelStatus]
     comments_file: str
     comments_file_found: bool
@@ -626,10 +663,48 @@ def _sort_state(hub: Hub) -> SortState:
 # --- Loading data --------------------------------------------------------------------------------
 
 def _default_model() -> str:
+    """The Gemma model that writes the report (and sorts when a Gemma model is asked for by name)."""
     try:
         return ai.get_model_name()
     except ai.AIError as err:
         raise ApiError(503, "model_unavailable", _safe(err)) from None
+
+
+def _default_sort_model() -> str:
+    """Who sorts when a request names no model. logreg unless FANVOICE_SORT_MODEL says otherwise."""
+    name = os.environ.get(SORT_MODEL_ENV_VAR, "").strip() or DEFAULT_SORT_MODEL
+    if name not in SORT_MODELS:
+        raise ApiError(500, "bad_setting",
+                       f"{SORT_MODEL_ENV_VAR} must be one of: {', '.join(SORT_MODELS)}. Got {name[:40]!r}.")
+    return name
+
+
+def _ml_model_ready(settings: Settings, name: str) -> bool:
+    """Are the trained model and its metadata on disk? Only looks at the files; nothing is loaded."""
+    return (settings.models_dir / f"{name}.joblib").is_file() and (settings.models_dir / f"{name}.json").is_file()
+
+
+class _MLModelError(Exception):
+    """The trained model cannot be used. The message says how to fix it and never holds comment text."""
+
+
+def _ml_step(name: str, settings: Settings):  # noqa: ANN202
+    """Load the trained model once and return a function that sorts one chunk with it."""
+    try:
+        from backend.ml import predict   # imported here so a missing ML library never stops the page
+    except ImportError as err:
+        raise _MLModelError(
+            f"The ML code could not be loaded ({type(err).__name__}). On a Mac, XGBoost needs: brew install libomp"
+        ) from None
+    try:
+        loaded = predict.load_model(name, settings.models_dir)
+    except predict.PredictError as err:
+        raise _MLModelError(f"{err} Command: {TRAIN_COMMAND}") from None
+
+    def step(chunk: pd.DataFrame) -> None:
+        predict.predict_comments(chunk, name, results_path=settings.results_path, loaded=loaded)
+
+    return step
 
 
 def _load_comments(settings: Settings) -> pd.DataFrame:
@@ -715,6 +790,23 @@ def _build_tables(settings: Settings, model: str, period: str, top_n: int,
     return comments, results, tables, note
 
 
+def _quote(text: object) -> str:
+    """The comment as one line, cut to MAX_QUOTE_CHARS with an ellipsis."""
+    line = " ".join(str(text).split()) if isinstance(text, str) else ""
+    return line if len(line) <= MAX_QUOTE_CHARS else line[:MAX_QUOTE_CHARS - 1].rstrip() + "…"
+
+
+def _top_complaints(comments: pd.DataFrame, table: pd.DataFrame) -> list[TopComplaintRow]:
+    """counts.py ranked them (no text); only these rows get their text, looked up by comment_id."""
+    unique = comments.drop_duplicates("comment_id")
+    texts = dict(zip(unique["comment_id"].astype(str), unique["text"]))
+    return [
+        TopComplaintRow(rank=int(row["rank"]), video_id=str(row["video_id"]), video_title=str(row["video_title"]),
+                        likes=int(row["likes"]), text=_quote(texts.get(str(row["comment_id"]))))
+        for row in table.to_dict("records")
+    ]
+
+
 def _rows(frame: pd.DataFrame) -> list[dict[str, object]]:
     """A table as a list of plain dicts. NaN becomes null; numpy numbers become plain numbers."""
     return json.loads(frame.to_json(orient="records"))
@@ -733,13 +825,23 @@ def _stamp(path: Path) -> tuple[int, int] | None:
 def _run_job(hub: Hub, job: SortJob, comments: pd.DataFrame, settings: Settings) -> None:
     """Sort in chunks, so progress can be shown and a failure keeps what was saved."""
     try:
-        size = SORT_CHUNK_SIZE * settings.sort_workers   # a bigger chunk keeps every worker busy
+        if job.model in ML_SORT_MODELS:
+            step, size = _ml_step(job.model, settings), ML_CHUNK_SIZE
+        else:
+            size = SORT_CHUNK_SIZE * settings.sort_workers   # a bigger chunk keeps every worker busy
+
+            def step(chunk: pd.DataFrame) -> None:
+                sorter.sort_comments(chunk, model=job.model, results_path=settings.results_path,
+                                     workers=settings.sort_workers)
+
         for start in range(0, len(comments), size):
-            chunk = comments.iloc[start:start + size]
-            sorter.sort_comments(chunk, model=job.model, results_path=settings.results_path,
-                                 workers=settings.sort_workers)
+            step(comments.iloc[start:start + size])
             job.processed = min(start + size, job.total)
         job.state = "done"
+    except _MLModelError as err:
+        job.error_code = "model_unavailable"
+        job.error_message = _safe(err, settings.data_dir)
+        job.state = "failed"
     except ai.AIError as err:
         job.error_code = "model_unavailable"
         job.error_message = _safe(err, settings.data_dir) + " Answers already saved are kept."
@@ -827,16 +929,29 @@ def _pick_comments(settings: Settings, comments: pd.DataFrame, body: SortRequest
 
 
 def build_status(settings: Settings) -> StatusResponse:
-    """Can sorting work now? The AI model check is ai.py's; this adds the data file."""
+    """Can sorting work now (with the default sorter)? Can the report be written? The AI model check is ai.py's."""
     ready = ai.readiness()
+    sort_model = _default_sort_model()
     data_found = settings.comments_path.is_file()
-    message = ready.message
+    ml_ready = {name: _ml_model_ready(settings, name) for name in ML_SORT_MODELS}
+    if sort_model in ML_SORT_MODELS:
+        sorter_ready = ml_ready[sort_model]
+        if sorter_ready:
+            message = f"Ready: the trained {sort_model} model sorts, with no AI model needed."
+        else:
+            message = f"The trained {sort_model} model was not found in models/. Train it with: {TRAIN_COMMAND}"
+        message += (f" The brief is written by {ready.default_model}." if ready.ready
+                    else f" The brief needs the AI model: {ready.message}")
+    else:
+        sorter_ready = ready.ready
+        message = ready.message
     if not data_found:
         message += f" The comments file {settings.comments_file} was not found in the data folder."
     return StatusResponse(
-        can_sort=ready.ready and data_found, model_server_running=ready.running,
-        default_model=ready.default_model,
-        models=[ModelStatus(name=name, installed=name in ready.installed) for name in ai.ALLOWED_MODELS],
+        can_sort=sorter_ready and data_found, model_server_running=ready.running,
+        default_model=ready.default_model, default_sort_model=sort_model, brief_ready=ready.ready,
+        models=[ModelStatus(name=name, installed=ml_ready[name]) for name in ML_SORT_MODELS]
+        + [ModelStatus(name=name, installed=name in ready.installed) for name in GEMMA_MODELS],
         comments_file=settings.comments_file, comments_file_found=data_found,
         labels_file_set=settings.labels_file is not None, sort_workers=settings.sort_workers,
         message=message, **_label(settings),
@@ -934,7 +1049,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _check_origin(request, settings)
 
         body = body or SortRequest()
-        model = body.model or _default_model()
+        model = body.model or _default_sort_model()
 
         if not hub.sort_lock.acquire(blocking=False):
             raise ApiError(409, "sort_running", "A sort is already running. Check GET /sort/status.",
@@ -966,14 +1081,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """The counted tables for one model's groups."""
         hub = _hub(request)
         cfg = _active(hub)
-        model = query.model or _default_model()
-        _, _, tables, topics_note = _build_tables(cfg, model, query.period, query.top_n, query.scope)
+        model = query.model or _default_sort_model()
+        comments, _, tables, topics_note = _build_tables(cfg, model, query.period, query.top_n, query.scope)
         return ResultsResponse(
             model=model, period=query.period, top_n=query.top_n, scope=query.scope, sort_state=_sort_state(hub),
             group_counts=_rows(tables["group_counts"]),
             top_requests=_rows(tables["top_requests"]),
             complaints_per_video=_rows(tables["complaints_per_video"]),
             most_complained=_rows(tables["most_complained"]),
+            top_complaints=_top_complaints(comments, tables["top_complaints"]),
             trend=_rows(tables["trend"]),
             topic_trend=_rows(tables["topic_trend"]),
             coverage=_rows(tables["coverage"]),
@@ -986,7 +1102,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """The written report. The model is asked at most once per set of inputs."""
         hub = _hub(request)
         cfg = _active(hub)
-        model = query.model or _default_model()
+        model = query.model or _default_sort_model()
         writer = query.writer_model or _default_model()
         key = (hub.active_id, model, writer, query.period, query.top_n, query.scope,
                _stamp(cfg.results_path), _stamp(cfg.comments_path))

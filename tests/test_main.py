@@ -24,6 +24,7 @@ Video v2: 5 comments, 2 complaints, 40.0%. Video v1: 5 comments, 0 complaints, 0
 By month: 2026-08-01 holds 5 comments, 2026-09-01 holds 5.
 """
 
+import json
 import sys
 import threading
 import time
@@ -110,8 +111,13 @@ def full_results(model: str = E4B) -> list[tuple[str, str, str]]:
 
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
-    """No real model, no network, one fixed model setting."""
+    """No real model, no network, one fixed model setting.
+
+    The default sorter is logreg (open decision 4). Most tests here check the Gemma path, so they set
+    FANVOICE_SORT_MODEL to gemma4:e4b; the logreg tests at the end of this file remove it.
+    """
     monkeypatch.setenv(ai.MODEL_ENV_VAR, E4B)
+    monkeypatch.setenv(main.SORT_MODEL_ENV_VAR, E4B)
 
     def no_client(*args, **kwargs):
         raise AssertionError("a test tried to build a real Ollama client")
@@ -131,7 +137,8 @@ def data_dir(tmp_path):
 
 @pytest.fixture
 def settings(data_dir):
-    return main.Settings(data_dir=data_dir, comments_file="comments.csv")
+    # models_dir points at an empty folder, so the real models/ is never read.
+    return main.Settings(data_dir=data_dir, comments_file="comments.csv", models_dir=data_dir.parent / "models")
 
 
 @pytest.fixture
@@ -205,9 +212,10 @@ def test_results_shape_and_hand_counts(client, sorted_data):
     body = response.json()
     assert set(body) == {
         "synthetic", "banner", "model", "period", "top_n", "scope", "sort_state", "group_counts",
-        "top_requests", "complaints_per_video", "most_complained", "trend", "topic_trend", "coverage",
-        "topics_note",
+        "top_requests", "complaints_per_video", "most_complained", "top_complaints", "complaint_group", "trend",
+        "topic_trend", "coverage", "topics_note",
     }
+    assert body["complaint_group"] == GROUPS[3] == "complaint"
     assert body["scope"] == "all"
     assert body["topics_note"] is None, "synthetic comments use the plan's keywords, not discovery"
     assert (body["model"], body["period"], body["top_n"], body["sort_state"]) == (E4B, "W", 5, "idle")
@@ -254,7 +262,7 @@ def test_results_for_another_model_only_counts_that_model(client, sorted_data):
 
 def test_results_default_model_follows_the_setting(client, sorted_data, monkeypatch):
     write_results(sorted_data, full_results(E2B))
-    monkeypatch.setenv(ai.MODEL_ENV_VAR, E2B)
+    monkeypatch.setenv(main.SORT_MODEL_ENV_VAR, E2B)
     assert client.get("/results").json()["model"] == E2B
 
 
@@ -311,8 +319,13 @@ def test_results_model_without_rows(client, sorted_data):
 
 
 def test_results_ml_model_without_rows_has_no_sort_hint(client, sorted_data):
-    error = assert_error(client.get("/results", params={"model": "logreg"}), 404, "no_results")
+    error = assert_error(client.get("/results", params={"model": "xgboost"}), 404, "no_results")
     assert "POST /sort" not in error["message"]
+
+
+def test_results_logreg_without_rows_says_to_sort_with_it(client, sorted_data):
+    error = assert_error(client.get("/results", params={"model": "logreg"}), 404, "no_results")
+    assert "POST /sort" in error["message"]
 
 
 def test_results_missing_comments_file(sorted_data):
@@ -411,7 +424,7 @@ def test_sort_limit_sorts_only_the_first_comments(client, data_dir, sort_model):
 
 
 @pytest.mark.parametrize("body", [
-    {"model": "gpt-4"}, {"limit": 0}, {"limit": 20_001}, {"limit": "many"}, {"extra": 1}, {"model": "logreg"},
+    {"model": "gpt-4"}, {"limit": 0}, {"limit": 20_001}, {"limit": "many"}, {"extra": 1}, {"model": "xgboost"},
 ])
 def test_sort_rejects_bad_bodies(client, data_dir, sort_model, body):
     assert_error(client.post("/sort", json=body), 422, "invalid_request")
@@ -798,8 +811,16 @@ def test_no_comment_text_or_username_in_any_response(app, client, sorted_data, s
     seen.append(client.get("/sort/status"))
 
     assert len(seen) > 10
+    complaint_texts = {row[4] for row in COMMENTS if GROUP_OF[row[0]] == "complaint"}
     for response in seen:
-        haystack = response.text + str(dict(response.headers))
+        body_text = response.text
+        # The one allowed exception: /results quotes the most-liked complaints in top_complaints, nowhere else.
+        if response.request.url.path == "/results" and response.status_code == 200:
+            body = response.json()
+            quotes = {row["text"] for row in body.pop("top_complaints")}
+            assert quotes <= complaint_texts
+            body_text = json.dumps(body)
+        haystack = body_text + str(dict(response.headers))
         for secret in [*COMMENT_TEXTS, *USERNAMES, SECRET, "spam.example"]:
             assert secret not in haystack, f"{secret!r} leaked from {response.request.url}"
 
@@ -1083,7 +1104,10 @@ def test_status_says_ready_when_the_model_is_installed(client, monkeypatch):
     body = client.get("/status").json()
     assert body["can_sort"] is True and body["model_server_running"] is True
     assert body["default_model"] == E4B
-    assert body["models"] == [{"name": E4B, "installed": True}, {"name": E2B, "installed": True}]
+    assert body["models"] == [
+        {"name": "logreg", "installed": False}, {"name": E4B, "installed": True}, {"name": E2B, "installed": True},
+    ]
+    assert body["default_sort_model"] == E4B and body["brief_ready"] is True
     assert body["comments_file"] == "comments.csv" and body["comments_file_found"] is True
     assert body["labels_file_set"] is False and body["sort_workers"] == 1
     assert body["message"].startswith("Ready") and body["synthetic"] is True and body["banner"] == SYNTHETIC_BANNER
@@ -1101,7 +1125,7 @@ def test_status_says_which_model_to_install(client, monkeypatch):
     body = client.get("/status").json()
     assert body["can_sort"] is False
     assert body["message"] == f"The model {E4B} is not installed. Run: ollama pull {E4B}"
-    assert body["models"][0] == {"name": E4B, "installed": False}
+    assert {"name": E4B, "installed": False} in body["models"]
 
 
 def test_status_follows_the_model_setting(client, monkeypatch):
@@ -1762,3 +1786,148 @@ def test_the_brief_is_kept_separately_for_each_scope(client, sorted_data, report
     assert len(report_model.calls) == 2, "a brief written for one scope is never served for another"
     again = client.get("/report", params={"scope": "random-300"}).json()
     assert again["cached"] is True and len(report_model.calls) == 2
+
+
+# --- logreg is the default sorter (open decision 4, 2026-11-29) ----------------------------------------
+# A tiny real logreg is trained once, by backend/ml/train.py, into pytest's tmp folder. The real models/
+# folder is never read. Gemma is never asked: the fake sort model must stay unused.
+
+@pytest.fixture(scope="module")
+def trained_models(tmp_path_factory):
+    from tests.test_train import make_comments, run_train
+
+    base = tmp_path_factory.mktemp("trained")
+    comments, labels = make_comments()
+    run_train(base, comments, labels, save_models=True, models_dir=base / "models")
+    return base / "models"
+
+
+@pytest.fixture
+def logreg_default(monkeypatch):
+    monkeypatch.delenv(main.SORT_MODEL_ENV_VAR, raising=False)
+
+
+def logreg_client(data_dir, models_dir):
+    settings = main.Settings(data_dir=data_dir, comments_file="comments.csv", models_dir=models_dir)
+    return TestClient(main.create_app(settings), base_url=HOST, raise_server_exceptions=False)
+
+
+def test_the_default_sorter_is_logreg():
+    assert main.DEFAULT_SORT_MODEL == "logreg"
+    assert main.SORT_MODELS[0] == "logreg"
+    assert set(main.GEMMA_MODELS) == set(ai.ALLOWED_MODELS)
+    assert "xgboost" not in main.SORT_MODELS and "xgboost" in main.RESULT_MODELS
+
+
+def test_a_sort_with_no_model_uses_logreg_and_never_asks_gemma(logreg_default, data_dir, trained_models, sort_model):
+    client = logreg_client(data_dir, trained_models)
+    started = client.post("/sort", json={})
+    assert started.status_code == 202 and started.json()["model"] == "logreg"
+    status = wait_sort_finished(client)
+    assert status["state"] == "done" and status["processed"] == 10
+    assert sort_model.calls == []
+
+    saved = pd.read_csv(data_dir / "results.csv", dtype=str)
+    assert len(saved) == 10 and set(saved["model"]) == {"logreg"}
+    assert set(saved["group"]) <= set(GROUPS)
+
+    body = client.get("/results").json()
+    assert body["model"] == "logreg"
+    assert sum(row["count"] for row in body["group_counts"]) == 10
+
+
+def test_a_second_logreg_sort_keeps_the_saved_answers(logreg_default, data_dir, trained_models, sort_model):
+    client = logreg_client(data_dir, trained_models)
+    client.post("/sort", json={})
+    wait_sort_finished(client)
+    first = (data_dir / "results.csv").read_text()
+    client.post("/sort", json={})
+    assert wait_sort_finished(client)["state"] == "done"
+    assert (data_dir / "results.csv").read_text() == first
+
+
+def test_a_logreg_sort_without_a_trained_model_fails_clearly(logreg_default, client, data_dir, sort_model):
+    client.post("/sort", json={})
+    status = wait_sort_finished(client)
+    assert status["state"] == "failed" and status["error_code"] == "model_unavailable"
+    assert "backend.ml.train" in status["error_message"]
+    assert not (data_dir / "results.csv").exists()
+    assert sort_model.calls == []
+    assert client.post("/sort", json={"model": E2B}).status_code == 202     # the lock was released
+
+
+def test_gemma_can_still_be_chosen_when_logreg_is_the_default(logreg_default, data_dir, trained_models, sort_model):
+    client = logreg_client(data_dir, trained_models)
+    assert client.post("/sort", json={"model": E2B, "limit": 2}).status_code == 202
+    assert wait_sort_finished(client)["state"] == "done"
+    assert sort_model.calls == [E2B, E2B]
+
+
+def test_the_brief_counts_logregs_groups_but_gemma_writes_it(logreg_default, data_dir, report_model):
+    write_results(data_dir, full_results("logreg"))
+    client = TestClient(main.create_app(main.Settings(data_dir=data_dir, comments_file="comments.csv")),
+                        base_url=HOST, raise_server_exceptions=False)
+    body = client.get("/report").json()
+    assert body["model"] == "logreg" and body["writer_model"] == E4B
+    assert report_model.calls == [E4B]
+
+
+def test_status_with_logreg_ready_and_the_ai_model_off(logreg_default, data_dir, trained_models, monkeypatch):
+    server_has(monkeypatch, [], running=False)
+    body = logreg_client(data_dir, trained_models).get("/status").json()
+    assert body["can_sort"] is True and body["default_sort_model"] == "logreg"
+    assert body["brief_ready"] is False
+    assert {"name": "logreg", "installed": True} in body["models"]
+    assert "no AI model needed" in body["message"] and "brief needs the AI model" in body["message"]
+
+
+def test_status_without_a_trained_logreg_says_how_to_train(logreg_default, client, monkeypatch):
+    server_has(monkeypatch, [E4B])
+    body = client.get("/status").json()
+    assert body["can_sort"] is False and body["brief_ready"] is True
+    assert {"name": "logreg", "installed": False} in body["models"]
+    assert main.TRAIN_COMMAND in body["message"]
+
+
+def test_a_bad_sort_model_setting_is_refused_at_start():
+    with pytest.raises(main.SettingsError, match=main.SORT_MODEL_ENV_VAR):
+        main.load_settings({main.SORT_MODEL_ENV_VAR: "xgboost"})
+    assert main.load_settings({main.SORT_MODEL_ENV_VAR: "gemma4:e2b"}).port == main.DEFAULT_PORT
+
+
+
+# --- Top complaints: the only comment text the API sends -----------------------------------------------
+
+def test_results_quote_the_most_liked_complaints(client, sorted_data):
+    # Complaints: c6 has 3 likes, c4 has 1. Both are on v2 "Audio Tests".
+    body = client.get("/results").json()
+    assert body["top_complaints"] == [
+        {"rank": 1, "video_id": "v2", "video_title": "Audio Tests", "likes": 3,
+         "text": "Intro was far too long, walrus"},
+        {"rank": 2, "video_id": "v2", "video_title": "Audio Tests", "likes": 1,
+         "text": "The audio was awful in the pelican section"},
+    ]
+    assert not any(name in json.dumps(body) for name in USERNAMES)
+
+
+def test_a_long_complaint_is_cut_to_the_quote_limit(data_dir):
+    long_text = "Bad audio " + "really " * 80 + "END-MARKER"
+    rows = [("L1", "v1", "Studio Tour", "2026-08-03T10:00:00Z", long_text, 9, "RealPerson_Long")]
+    pd.DataFrame(rows, columns=["comment_id", "video_id", "video_title", "published_at", "text", "like_count",
+                                "username"]).to_csv(data_dir / "long.csv", index=False)
+    write_results(data_dir, [("L1", "complaint", E4B)])
+    client = TestClient(main.create_app(main.Settings(data_dir=data_dir, comments_file="long.csv")),
+                        base_url=HOST, raise_server_exceptions=False)
+    quote = client.get("/results").json()["top_complaints"][0]["text"]
+    assert len(quote) == main.MAX_QUOTE_CHARS and quote.endswith("…")
+    assert quote.startswith("Bad audio really") and "END-MARKER" not in quote
+
+
+def test_no_complaints_gives_an_empty_list(client, data_dir):
+    write_results(data_dir, [(cid, "praise", E4B) for cid in GROUP_OF])
+    assert client.get("/results").json()["top_complaints"] == []
+
+
+def test_top_complaints_follow_the_scope(client, sorted_data):
+    body = client.get("/results", params={"scope": "random-300"}).json()
+    assert [row["likes"] for row in body["top_complaints"]] == [3, 1]     # 10 comments: the sample is all of them

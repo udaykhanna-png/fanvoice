@@ -330,3 +330,25 @@ html { scroll-behavior: smooth; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Top 3 complaints: the fans' own words */
+.quotes { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 12px; }
+.quote { border-left: 3px solid var(--danger); padding: 8px 0 8px 14px; }
+.quote blockquote { margin: 0; font-size: 1rem; line-height: 1.5; overflow-wrap: anywhere; }
+.quote-meta { margin: 6px 0 0; color: var(--muted); font-size: 0.85rem; }
+
+/* One video or none: the complaint share as one line instead of a one-bar chart */
+.stat-line { margin: 12px 0 4px; font-size: 1.15rem; line-height: 1.5; }
+.stat-line strong { font-size: 1.6rem; color: var(--danger); margin-right: 2px; }
+.stat-where { display: block; color: var(--muted); font-size: 0.9rem; }
+
+/* Switching tabs: the new panel fades in, sliding from the side you are moving towards. A panel's animation
+   starts again each time it is shown, because a hidden panel is not drawn at all. */
+@media (prefers-reduced-motion: no-preference) {
+  .tabpanel[data-enter="next"] { animation: panel-next 0.25s ease-out; }
+  .tabpanel[data-enter="back"] { animation: panel-back 0.25s ease-out; }
+  /* One movement at a time: the sections inside do not also rise once the panel slides. */
+  .tabpanel[data-enter] .block, .tabpanel[data-enter] .hero-card, .tabpanel[data-enter] .runner { animation: none; }
+}
+@keyframes panel-next { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: none; } }
+@keyframes panel-back { from { opacity: 0; transform: translateX(-18px); } to { opacity: 1; transform: none; } }
