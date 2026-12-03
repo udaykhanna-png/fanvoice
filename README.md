@@ -8,7 +8,28 @@ Everything runs on your own computer. No comment is sent to an outside service.
 
 > **Important: the demo data is synthetic.** The channel, the videos and the ~3,000 comments in the demo are made up by a generator in this repository. Any accuracy shown for them is **not** real-world accuracy. The page says so in a banner whenever synthetic data is showing.
 
-<!-- TODO: add a screenshot or a short demo video here, for example docs/screenshot.png -->
+![FanVoice: the "Make this next" tab, ranking what fans ask for (synthetic demo data)](assets/screenshots/1-overview.png)
+
+<details>
+<summary><b>More screenshots</b>: groups, complaints, trends, evaluation (all synthetic demo data)</summary>
+
+**What fans write:** every comment sorted into the 7 groups, with mixed-language (Hinglish) comments shown as their own part of each bar.
+
+![What fans write tab](assets/screenshots/2-groups.png)
+
+**Major complaints:** complaint share per video (the planted spike on one video stands out) and the 3 most-liked complaints, without usernames.
+
+![Major complaints tab](assets/screenshots/3-complaints.png)
+
+**Trends:** comments per group and content requests per topic, week by week.
+
+![Trends tab](assets/screenshots/4-trends.png)
+
+**Evaluation:** every model scored on the same 199 hand-labelled comments, against how often the two human labellers agree (the gold line). These are scores on synthetic comments, not real-world accuracy.
+
+![Evaluation tab](assets/screenshots/5-evaluation.png)
+
+</details>
 
 ## What it does
 
