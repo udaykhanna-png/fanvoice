@@ -138,41 +138,37 @@ What they show: logistic regression came close to the bigger Gemma model (85.4% 
 
 ## Run it
 
-You need:
-
-- **Python 3.14** (the versions in `requirements.txt` are pinned to it).
-- **[Ollama](https://ollama.com)** with one of the two Gemma models, for the written brief and for sorting with Gemma. Sorting with logistic regression (the default) needs no AI model. The Gemma models are large (about 7.5 GB for `gemma4:e2b`, 9.5 GB for `gemma4:e4b`), so allow plenty of disk space and memory. The team ran both on a 16 GB Mac, which was under memory pressure with `e4b`.
-- On a Mac, the OpenMP library for XGBoost: `brew install libomp`.
+**You need:** Python 3.14 (the versions in `requirements.txt` are pinned to it). That is all for sorting: no AI model, no big download, no special hardware. On a Mac, also run `brew install libomp` once, because the training code loads XGBoost, which needs it.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-ollama pull gemma4:e2b        # or gemma4:e4b, the bigger and slower one
-```
-
-Train the classical models on the frozen hand labels (the saved models in `models/` are not committed, so do this once; the demo comments are synthetic, hence `--synthetic`):
-
-```bash
 .venv/bin/python -m backend.ml.train --comments data/sample_synth.csv --labels data/labels.csv --synthetic
+.venv/bin/python -m backend.main --open
 ```
 
-This writes the out-of-fold predictions that the scores come from, and saves the models. To sort comments with a saved model from the command line:
+The training step runs once. It tests logistic regression and XGBoost on the frozen hand labels (out-of-fold), writes the predictions the scores come from, and saves the models in `models/`. Those files are not committed to git, so every fresh copy of the project trains once. The demo comments are synthetic, hence `--synthetic`.
+
+The page is at `http://127.0.0.1:8000`; the server listens on this computer only. A pill at the top tells you whether the trained model is ready. On a Mac you can also double-click `start.command` instead of the last command.
+
+To sort a file from the command line with a saved model:
 
 ```bash
 .venv/bin/python -m backend.ml.predict --comments data/sample_synth.csv --model logreg
 ```
 
-Start it:
+### Optional: add a local AI model (Gemma)
 
-```bash
-.venv/bin/python -m backend.main --open
-```
+You only need this for **the written brief**, or if you want a Gemma model to sort instead of logistic regression.
 
-On a Mac you can also double-click `start.command`. The page is at `http://127.0.0.1:8000`; the server listens on this computer only. A pill at the top of the page tells you whether the AI model is ready.
+1. Install [Ollama](https://ollama.com).
+2. Pull a model: `ollama pull gemma4:e2b` (about 7.5 GB), or `gemma4:e4b` (about 9.5 GB, bigger and slower).
 
-Settings go in a `.env` file (all optional): `FANVOICE_MODEL`, `FANVOICE_DATA_FILE`, `FANVOICE_DATA_IS_SYNTHETIC`, `FANVOICE_LABELS_FILE`, `FANVOICE_SORT_WORKERS`, `FANVOICE_PORT`. See the top of `backend/main.py`.
+Allow plenty of disk space and memory. The team ran both on a 16 GB Mac, which was under memory pressure with `e4b`. On that Mac `gemma4:e4b` sorted about 1.2 comments per second and `gemma4:e2b` about 5.5 (48-comment runs), so use the page's "How many" menu to sort a sample of 300 first. The classical models need no download and sort much faster.
 
-**Speed.** On the team's 16 GB Mac, `gemma4:e4b` sorted about 1.2 comments per second and `gemma4:e2b` about 5.5 (48-comment runs). Use the page's "How many" menu to sort a sample of 300 first.
+### Settings
+
+Settings go in a `.env` file (all optional): `FANVOICE_SORT_MODEL` (who sorts by default; `logreg` unless you change it), `FANVOICE_MODEL`, `FANVOICE_DATA_FILE`, `FANVOICE_DATA_IS_SYNTHETIC`, `FANVOICE_LABELS_FILE`, `FANVOICE_SORT_WORKERS`, `FANVOICE_PORT`. See the top of `backend/main.py`.
 
 ## Using your own comments
 
